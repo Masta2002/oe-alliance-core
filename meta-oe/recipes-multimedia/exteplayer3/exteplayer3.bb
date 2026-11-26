@@ -4,8 +4,20 @@ SECTION = "multimedia"
 LICENSE = "GPL-2.0-only"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171dd6425610833a22dbe6"
 
-DEPENDS = "ffmpeg-ext zlib bzip2 libxml2 xz libbluray openssl librtmp libudfread"
-RDEPENDS:${PN} += "ffmpeg-ext-libs libxml2 zlib bzip2 liblzma libbluray openssl librtmp libudfread"
+# The system FFmpeg 9 carries the playback patches (see
+# recipes-multimedia/ffmpeg, ffmpeg_9.%.bbappend), so the player is built
+# against it. The oe-alliance tree (skyjet18 sync) needs nothing but
+# FFmpeg and the C library. OpenBH and OpenViX build their own exteplayer3
+# repositories, which do not build against FFmpeg 9 yet and still link the
+# other libraries: they stay on ffmpeg-ext (FFmpeg 6.1 in /usr/lib/ffmpeg-ext).
+DEPENDS = "ffmpeg"
+
+FFMPEG_EXT_DEPENDS = "ffmpeg-ext zlib bzip2 libxml2 xz libbluray openssl librtmp libudfread"
+FFMPEG_EXT_RDEPENDS = " ffmpeg-ext-libs libxml2 zlib bzip2 liblzma libbluray openssl librtmp libudfread"
+DEPENDS:openbh = "${FFMPEG_EXT_DEPENDS}"
+DEPENDS:openvix = "${FFMPEG_EXT_DEPENDS}"
+RDEPENDS:${PN}:append:openbh = "${FFMPEG_EXT_RDEPENDS}"
+RDEPENDS:${PN}:append:openvix = "${FFMPEG_EXT_RDEPENDS}"
 
 inherit gitpkgv autotools pkgconfig upx-compress
 
@@ -43,6 +55,7 @@ EXTEPLAYER3_VERSION[vardepvalue] = ""
 
 PV = "git"
 PKGV = "${EXTEPLAYER3_VERSION}+git${GITPKGV}"
+PR = "r1"
 
 SRC_URI:openbh = "git://github.com/BlackHole/exteplayer3.git;branch=master;protocol=https"
 SRC_URI:openvix = "git://github.com/OpenViX/exteplayer3.git;branch=master;protocol=https"
@@ -53,18 +66,27 @@ EXTRA_OECONF = ""
 PACKAGECONFIG ??= ""
 PACKAGECONFIG:append:dreamone = " dreamnextgen"
 PACKAGECONFIG:append:dreamtwo = " dreamnextgen"
+# alsa-lib: only the OpenBH/OpenViX trees still link it
 PACKAGECONFIG[dreamnextgen] = "--enable-dreamnextgen,--disable-dreamnextgen,alsa-lib"
 
-LDFLAGS:append = " \
+# ffmpeg-ext lives in its own directory, with its own pkg-config dir
+# (OpenBH, OpenViX only)
+FFMPEG_EXT_LDFLAGS = " \
     -L${STAGING_LIBDIR}/ffmpeg-ext \
     -Wl,-rpath,/usr/lib/ffmpeg-ext \
     -Wl,-rpath-link,${STAGING_LIBDIR}/ffmpeg-ext \
 "
+LDFLAGS:append:openbh = "${FFMPEG_EXT_LDFLAGS}"
+LDFLAGS:append:openvix = "${FFMPEG_EXT_LDFLAGS}"
 
 # ffmpeg-ext ships its own pkg-config dir under libdir/ffmpeg-ext/pkgconfig
 # — make configure see it ahead of the system ffmpeg .pc.
-do_configure:prepend() {
+do_configure:prepend:openbh() {
+    export PKG_CONFIG_PATH="${STAGING_LIBDIR}/ffmpeg-ext/pkgconfig:${PKG_CONFIG_PATH}"
+}
+do_configure:prepend:openvix() {
     export PKG_CONFIG_PATH="${STAGING_LIBDIR}/ffmpeg-ext/pkgconfig:${PKG_CONFIG_PATH}"
 }
 
-INSANE_SKIP:${PN} += "ldflags rpaths"
+INSANE_SKIP:${PN}:append:openbh = " ldflags rpaths"
+INSANE_SKIP:${PN}:append:openvix = " ldflags rpaths"
