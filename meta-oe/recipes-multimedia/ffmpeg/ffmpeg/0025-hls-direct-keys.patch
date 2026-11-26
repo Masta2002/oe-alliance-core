@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:28 +0100
+Subject: [PATCH] avformat/hls: keys given directly in the key URI (key://,
+ keys://)
+
+A proxy or the player rewrites the EXT-X-KEY URI to carry the key; no key
+request is made. 0046 makes a key:// with a wrong length or non-hex digits
+fail instead of using the previous key.
+
+Default behaviour: unchanged for standard playlists: only key URIs with
+the non-standard schemes key:// (32 hex digits, the AES key itself) and
+keys:// (kid=key pairs passed to the mov demuxer as decryption_keys) are
+handled differently.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  6f8eca5378 added possibility to set decryption keys directly in HLS (skyjet18)
+
+Upstream-Status: Pending
+---
+ libavformat/hls.c | 29 ++++++++++++++++++++++++++---
+ 1 file changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 6fef9f9957..972bace94b 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -1442,6 +1442,24 @@ static int read_key(HLSContext *c, struct playlist *pls, struct segment *seg)
+     char *key_url = NULL;
+     int ret;
+ 
++    if (!strncmp(seg->key, "key://", 6)) {
++        /* the key is given directly as hex string */
++        if (strlen(seg->key + 6) != sizeof(pls->key) * 2)
++            av_log(pls->parent, AV_LOG_ERROR, "Failed to parse key %s - wrong key length\n",
++                   seg->key + 6);
++        else
++            ff_hex_to_data(pls->key, seg->key + 6);
++        av_strlcpy(pls->key_url, seg->key, sizeof(pls->key_url));
++        return 0;
++    }
++
++    if (!strncmp(seg->key, "keys://", 7)) {
++        /* "keys://" contains multiple kid=key pairs, they are passed to the
++         * mov demuxer as decryption_keys in hls_read_header() */
++        av_strlcpy(pls->key_url, seg->key, sizeof(pls->key_url));
++        return 0;
++    }
++
+     if (c->key_uri_replace_old && c->key_uri_replace_new &&
+         c->key_uri_replace_old[0]) {
+         key_url = av_strireplace(seg->key, c->key_uri_replace_old, c->key_uri_replace_new);
+@@ -2498,9 +2516,14 @@ static int hls_read_header(AVFormatContext *s)
+         seg = current_segment(pls);
+         if (seg && seg->key_type == KEY_SAMPLE_AES) {
+             if (strstr(in_fmt->name, "mov")) {
+-                char key[33];
+-                ff_data_to_hex(key, pls->key, sizeof(pls->key), 0);
+-                av_dict_set(&options, "decryption_key", key, 0);
++                if (!strncmp(pls->key_url, "keys://", 7)) {
++                    /* special URL with encoded kid=key pairs */
++                    av_dict_set(&options, "decryption_keys", pls->key_url + 7, 0);
++                } else {
++                    char key[33];
++                    ff_data_to_hex(key, pls->key, sizeof(pls->key), 0);
++                    av_dict_set(&options, "decryption_key", key, 0);
++                }
+             } else if (!c->crypto_ctx.aes_ctx) {
+                 c->crypto_ctx.aes_ctx = av_aes_alloc();
+                 if (!c->crypto_ctx.aes_ctx) {

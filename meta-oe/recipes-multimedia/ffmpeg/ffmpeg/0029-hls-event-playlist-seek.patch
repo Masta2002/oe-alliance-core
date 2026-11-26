@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:31 +0100
+Subject: [PATCH] avformat/hls: select an EVENT playlist switched in during
+ playback by timestamp
+
+Seeking in EVENT playlists and their duration are upstream in 9.0.2; only
+the timestamp match in select_cur_seq_no() of the original is ported.
+
+Default behaviour: changed only when a playlist is selected during
+playback (cur_timestamp set): an EVENT playlist is matched by timestamp
+like a finished one. The start of playback is not changed here (see
+0049).
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  187955ec34 hls: improved handling of event type playlist (skyjet18)
+
+Upstream-Status: Pending
+---
+ libavformat/hls.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index feaeb803e4..18983a1216 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -2105,7 +2105,7 @@ static int64_t select_cur_seq_no(HLSContext *c, struct playlist *pls)
+     /* If playback is already in progress (we are just selecting a new
+      * playlist) and this is a complete file, find the matching segment
+      * by counting durations. */
+-    if (pls->finished && c->cur_timestamp != AV_NOPTS_VALUE) {
++    if ((pls->finished || pls->type == PLS_TYPE_EVENT) && c->cur_timestamp != AV_NOPTS_VALUE) {
+         find_timestamp_in_playlist(c, pls, c->cur_timestamp, &seq_no, NULL);
+         return seq_no;
+     }

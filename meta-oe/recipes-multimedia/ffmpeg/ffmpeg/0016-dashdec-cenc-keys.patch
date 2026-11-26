@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:05:29 +0100
+Subject: [PATCH] avformat/dashdec, avformat/mov: CENC keys per representation
+ and per track type
+
+- mov: debug log lines for the KID/key list of decryption_keys; the key
+  length check had an operator precedence bug.
+- dashdec: cenc_decryption_key / cenc_decryption_keys attributes of a
+  Representation (an MPD written by a proxy for the player), per type keys
+  cenc_decryption_video_key / cenc_decryption_audio_key passed to the mov
+  demuxer of the representation.
+- dashdec/mov: decryption_video_key / decryption_audio_key and the
+  audio_rep_index / video_rep_index selection; with only a per type key
+  given, get_key_from_kid() returns an error instead of av_assert0().
+
+Default behaviour: unchanged unless the caller sets one of the new
+options or the MPD carries the non-standard cenc_decryption_key(s)
+attributes. New options: dash cenc_decryption_video_key,
+cenc_decryption_audio_key, audio_rep_index, video_rep_index (-1 = all,
+as before); mov decryption_video_key, decryption_audio_key. Debug logs
+for decryption_keys (key values are not printed, see 0044).
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  64fff86e98 added debug logs for multiple decryption keys (skyjet18)
+  cc8beef2e1 added support for parsing cenc key(s) from MPD playlist (skyjet18)
+  29eb871ab1 decryption key extention (atvcaptain)
+
+Upstream-Status: Pending
+---
+ libavformat/dashdec.c | 99 +++++++++++++++++++++++++++++++++++++++++--
+ libavformat/isom.h    |  4 ++
+ libavformat/mov.c     | 72 ++++++++++++++++++++++++++++---
+ 3 files changed, 165 insertions(+), 10 deletions(-)
+
+diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
+index 740ac6bc1c..3dcb45c22a 100644
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -123,6 +123,9 @@ struct representation {
+     uint32_t init_sec_buf_read_offset;
+     int64_t cur_timestamp;
+     int is_restart_needed;
++
++    char *cenc_decryption_key;
++    char *cenc_decryption_keys;
+ };
+ 
+ typedef struct DASHContext {
+@@ -161,6 +164,12 @@ typedef struct DASHContext {
+     int max_reload;
+     char *cenc_decryption_key;
+     char *cenc_decryption_keys;
++    char *cenc_decryption_video_key;
++    char *cenc_decryption_audio_key;
++    int audioRepIdx;
++    int videoRepIdx;
++    int audio_rep_index;
++    int video_rep_index;
+ 
+     /* Flags for init section*/
+     int is_init_section_common_video;
+@@ -376,6 +385,8 @@ static void free_representation(struct representation *pls)
+     av_freep(&pls->dependencyid);
+     av_freep(&pls->codecs);
+     av_freep(&pls->id);
++    av_freep(&pls->cenc_decryption_key);
++    av_freep(&pls->cenc_decryption_keys);
+     av_freep(&pls);
+ }
+ 
+@@ -388,6 +399,7 @@ static void free_video_list(DASHContext *c)
+     }
+     av_freep(&c->videos);
+     c->n_videos = 0;
++    c->videoRepIdx = 0;
+ }
+ 
+ static void free_audio_list(DASHContext *c)
+@@ -399,6 +411,7 @@ static void free_audio_list(DASHContext *c)
+     }
+     av_freep(&c->audios);
+     c->n_audios = 0;
++    c->audioRepIdx = 0;
+ }
+ 
+ static void free_subtitle_list(DASHContext *c)
+@@ -954,6 +967,7 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
+             return AVERROR(ENOMEM);
+         }
+     }
++
+     rep->parent = s;
+     representation_segmenttemplate_node = find_child_node_by_name(representation_node, "SegmentTemplate");
+     representation_baseurl_node = find_child_node_by_name(representation_node, "BaseURL");
+@@ -971,6 +985,41 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
+             goto enomem;
+     }
+ 
++    val = xmlGetProp(representation_node, "cenc_decryption_key");
++    if (val) {
++        rep->cenc_decryption_key = av_strdup(val);
++        av_log(s, AV_LOG_INFO, "Setting key %s for %s\n", rep->cenc_decryption_key, rep->id);
++        xmlFree(val);
++        if (!rep->cenc_decryption_key)
++            goto enomem;
++    }
++    else
++    {
++        if (type == AVMEDIA_TYPE_VIDEO && c->cenc_decryption_video_key != NULL)
++        {
++            rep->cenc_decryption_key = av_strdup(c->cenc_decryption_video_key);
++            if (!rep->cenc_decryption_key)
++                goto enomem;
++            av_log(s, AV_LOG_INFO, "Setting video key %s for %s\n", rep->cenc_decryption_key, rep->id);
++        }
++        else if (type == AVMEDIA_TYPE_AUDIO && c->cenc_decryption_audio_key != NULL)
++        {
++            rep->cenc_decryption_key = av_strdup(c->cenc_decryption_audio_key);
++            if (!rep->cenc_decryption_key)
++                goto enomem;
++            av_log(s, AV_LOG_INFO, "Setting audio key %s for %s\n", rep->cenc_decryption_key, rep->id);
++        }
++    }
++
++    val = xmlGetProp(representation_node, "cenc_decryption_keys");
++    if (val) {
++        rep->cenc_decryption_keys = av_strdup(val);
++        av_log(s, AV_LOG_INFO, "Setting keys %s for %s\n", rep->cenc_decryption_keys, rep->id);
++        xmlFree(val);
++        if (!rep->cenc_decryption_keys)
++            goto enomem;
++    }
++
+     baseurl_nodes[0] = mpd_baseurl_node;
+     baseurl_nodes[1] = period_baseurl_node;
+     baseurl_nodes[2] = adaptionset_baseurl_node;
+@@ -1142,12 +1191,37 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
+ 
+     switch (type) {
+     case AVMEDIA_TYPE_VIDEO:
+-        ret = av_dynarray_add_nofree(&c->videos, &c->n_videos, rep);
++        if((c->video_rep_index < 0) || (c->videoRepIdx == c->video_rep_index))
++        {
++          ret = av_dynarray_add_nofree(&c->videos, &c->n_videos, rep);
++          c->videoRepIdx++;
++        }
++        else
++        {
++          c->videoRepIdx++;
++          ret = 0;
++          goto free;
++        }
+         break;
+     case AVMEDIA_TYPE_AUDIO:
+-        ret = av_dynarray_add_nofree(&c->audios, &c->n_audios, rep);
++        if((c->audio_rep_index < 0) || (c->audioRepIdx == c->audio_rep_index))
++        {
++          ret = av_dynarray_add_nofree(&c->audios, &c->n_audios, rep);
++          c->audioRepIdx++;
++        }
++        else
++        {
++          c->audioRepIdx++;
++          ret = 0;
++          goto free;
++        }
+         break;
+     case AVMEDIA_TYPE_SUBTITLE:
++        if((c->video_rep_index >= 0) || (c->audio_rep_index >= 0)) // skeep subtitle
++        {
++          ret = 0;
++          goto free;
++        }
+         ret = av_dynarray_add_nofree(&c->subtitles, &c->n_subtitles, rep);
+         break;
+     }
+@@ -1572,6 +1646,8 @@ static int refresh_manifest(AVFormatContext *s)
+     c->audios = NULL;
+     c->n_subtitles = 0;
+     c->subtitles = NULL;
++    c->audioRepIdx = 0;
++    c->videoRepIdx = 0;
+     ret = parse_manifest(s, s->url, NULL);
+     if (ret)
+         goto finish;
+@@ -1986,9 +2062,18 @@ static int reopen_demux_for_component(AVFormatContext *s, struct representation
+     pls->ctx->pb = &pls->pb.pub;
+     pls->ctx->io_open  = nested_io_open;
+ 
+-    if (c->cenc_decryption_key)
++    if (pls->cenc_decryption_key)
++        av_dict_set(&in_fmt_opts, "decryption_key", pls->cenc_decryption_key, 0);
++    else if (c->cenc_decryption_key)
+         av_dict_set(&in_fmt_opts, "decryption_key", c->cenc_decryption_key, 0);
+-    if (c->cenc_decryption_keys)
++    if (c->cenc_decryption_video_key)
++        av_dict_set(&in_fmt_opts, "decryption_video_key", c->cenc_decryption_video_key, 0);
++    if (c->cenc_decryption_audio_key)
++        av_dict_set(&in_fmt_opts, "decryption_audio_key", c->cenc_decryption_audio_key, 0);
++
++    if (pls->cenc_decryption_keys)
++        av_dict_set(&in_fmt_opts, "decryption_keys", pls->cenc_decryption_keys, 0);
++    else if (c->cenc_decryption_keys)
+         av_dict_set(&in_fmt_opts, "decryption_keys", c->cenc_decryption_keys, 0);
+ 
+     // provide additional information from mpd if available
+@@ -2541,8 +2626,14 @@ static const AVOption dash_options[] = {
+         OFFSET(allowed_extensions), AV_OPT_TYPE_STRING,
+         {.str = "aac,m4a,m4s,m4v,mov,mp4,webm,ts"},
+         INT_MIN, INT_MAX, FLAGS},
++    {"audio_rep_index", "audio representation index to be used",
++        OFFSET(audio_rep_index), AV_OPT_TYPE_INT, {.i64 = -1}, INT_MIN, INT_MAX, FLAGS},
++    {"video_rep_index", "video representation index to be used",
++        OFFSET(video_rep_index), AV_OPT_TYPE_INT, {.i64 = -1}, INT_MIN, INT_MAX, FLAGS},
+     { "cenc_decryption_key", "Media default decryption key (hex)", OFFSET(cenc_decryption_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
+     { "cenc_decryption_keys", "Media decryption keys by KID (hex)", OFFSET(cenc_decryption_keys), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
++    { "cenc_decryption_video_key", "Media decryption video key scheme_cenc (hex)", OFFSET(cenc_decryption_video_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
++    { "cenc_decryption_audio_key", "Media decryption audio key scheme_cenc (hex)", OFFSET(cenc_decryption_audio_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
+     { "max_reload", "Maximum number of manifest reloads in get_current_fragment() before giving up",
+         OFFSET(max_reload), AV_OPT_TYPE_INT, { .i64 = 100 }, 0, INT_MAX, FLAGS },
+     {NULL}
+diff --git a/libavformat/isom.h b/libavformat/isom.h
+index e02af09aaa..1d4103cb54 100644
+--- a/libavformat/isom.h
++++ b/libavformat/isom.h
+@@ -376,6 +376,10 @@ typedef struct MOVContext {
+     struct AVAES *aes_decrypt;
+     uint8_t *decryption_default_key;
+     int decryption_default_key_len;
++    uint8_t *decryption_video_key;
++    int decryption_video_key_len;
++    uint8_t *decryption_audio_key;
++    int decryption_audio_key_len;
+     int enable_drefs;
+     int32_t movie_display_matrix[3][3]; ///< display matrix from mvhd
+     int have_read_mfra_size;
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 31bec1d547..5c8f5a7c05 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -8335,6 +8335,7 @@ static int mov_read_dfla(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+ static int get_key_from_kid(uint8_t* out, int len, MOVContext *c, AVEncryptionInfo *sample) {
+     AVDictionaryEntry *key_entry_hex;
+     char kid_hex[16*2+1];
++    size_t key_entry_len;
+ 
+     if (c->decryption_default_key && c->decryption_default_key_len != len) {
+         av_log(c->fc, AV_LOG_ERROR, "invalid default decryption key length: got %d, expected %d\n", c->decryption_default_key_len, len);
+@@ -8342,8 +8343,13 @@ static int get_key_from_kid(uint8_t* out, int len, MOVContext *c, AVEncryptionIn
+     }
+ 
+     if (!c->decryption_keys) {
+-        av_assert0(c->decryption_default_key);
++        if (!c->decryption_default_key) {
++            /* possible when only decryption_video_key/decryption_audio_key is set */
++            av_log(c->fc, AV_LOG_ERROR, "no decryption key for this stream\n");
++            return AVERROR_INVALIDDATA;
++        }
+         memcpy(out, c->decryption_default_key, len);
++        av_log(c->fc, AV_LOG_DEBUG, "Returning default decryption key\n");
+         return 0;
+     }
+ 
+@@ -8354,18 +8360,24 @@ static int get_key_from_kid(uint8_t* out, int len, MOVContext *c, AVEncryptionIn
+ 
+     ff_data_to_hex(kid_hex, sample->key_id, 16, 1);
+     key_entry_hex = av_dict_get(c->decryption_keys, kid_hex, NULL, AV_DICT_DONT_STRDUP_KEY|AV_DICT_DONT_STRDUP_VAL);
++
+     if (!key_entry_hex) {
+         if (!c->decryption_default_key) {
+             av_log(c->fc, AV_LOG_ERROR, "unable to find KID %s\n", kid_hex);
+             return -1;
+         }
+         memcpy(out, c->decryption_default_key, len);
++        av_log(c->fc, AV_LOG_DEBUG, "Returning default decryption key\n");
+         return 0;
+     }
+-    if (strlen(key_entry_hex->value) != len*2) {
++
++    key_entry_len = strlen(key_entry_hex->value);
++    if (key_entry_len != len*2) {
++        av_log(c->fc, AV_LOG_ERROR, "wrong key length: %zu\n", key_entry_len);
+         return -1;
+     }
+     ff_hex_to_data(out, key_entry_hex->value);
++    av_log(c->fc, AV_LOG_DEBUG, "Returning decryption key %s for kid %s\n", key_entry_hex->value, kid_hex);
+     return 0;
+ }
+ 
+@@ -8374,11 +8386,45 @@ static int cenc_scheme_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryption
+     int i, ret;
+     int bytes_of_protected_data;
+     uint8_t decryption_key[AES_CTR_KEY_SIZE];
++    AVStream *st = NULL;
++    int have_stream_key = 0;
+ 
+     if (!sc->cenc.aes_ctr) {
+-        ret = get_key_from_kid(decryption_key, sizeof(decryption_key), c, sample);
+-        if (ret < 0) {
+-            return ret;
++        if (sc->ffindex >= 0 && sc->ffindex < c->fc->nb_streams)
++            st = c->fc->streams[sc->ffindex];
++
++        if (st && st->codecpar) {
++            if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
++                c->decryption_video_key) {
++
++                if (c->decryption_video_key_len != AES_CTR_KEY_SIZE) {
++                    av_log(c->fc, AV_LOG_ERROR,
++                           "invalid video decryption key length: got %d, expected %d\n",
++                           c->decryption_video_key_len, AES_CTR_KEY_SIZE);
++                    return AVERROR_INVALIDDATA;
++                }
++                memcpy(decryption_key, c->decryption_video_key, AES_CTR_KEY_SIZE);
++                have_stream_key = 1;
++
++            } else if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
++                       c->decryption_audio_key) {
++
++                if (c->decryption_audio_key_len != AES_CTR_KEY_SIZE) {
++                    av_log(c->fc, AV_LOG_ERROR,
++                           "invalid audio decryption key length: got %d, expected %d\n",
++                           c->decryption_audio_key_len, AES_CTR_KEY_SIZE);
++                    return AVERROR_INVALIDDATA;
++                }
++                memcpy(decryption_key, c->decryption_audio_key, AES_CTR_KEY_SIZE);
++                have_stream_key = 1;
++            }
++        }
++
++        if (!have_stream_key) {
++            ret = get_key_from_kid(decryption_key, sizeof(decryption_key), c, sample);
++            if (ret < 0) {
++                return ret;
++            }
+         }
+ 
+         /* initialize the cipher */
+@@ -8731,7 +8777,7 @@ static int cenc_filter(MOVContext *mov, AVStream* st, MOVStreamContext *sc, AVPa
+             return AVERROR_INVALIDDATA;
+         }
+ 
+-        if (mov->decryption_keys || mov->decryption_default_key) {
++        if (mov->decryption_keys || mov->decryption_default_key || mov->decryption_video_key || mov->decryption_audio_key) {
+             return cenc_decrypt(mov, sc, encrypted_sample, pkt->data, pkt->size);
+         } else {
+             size_t size;
+@@ -11283,6 +11329,18 @@ static int mov_read_header(AVFormatContext *s)
+     MOVAtom atom = { AV_RL32("root") };
+     int i;
+ 
++    if (mov->decryption_video_key_len != 0 && mov->decryption_video_key_len != AES_CTR_KEY_SIZE) {
++        av_log(s, AV_LOG_ERROR, "Invalid decryption video key len %d expected %d\n",
++            mov->decryption_video_key_len, AES_CTR_KEY_SIZE);
++        return AVERROR(EINVAL);
++    }
++
++    if (mov->decryption_audio_key_len != 0 && mov->decryption_audio_key_len != AES_CTR_KEY_SIZE) {
++        av_log(s, AV_LOG_ERROR, "Invalid decryption audio key len %d expected %d\n",
++            mov->decryption_audio_key_len, AES_CTR_KEY_SIZE);
++        return AVERROR(EINVAL);
++    }
++
+     mov->fc = s;
+     mov->trak_index = -1;
+     mov->primary_item_id = -1;
+@@ -12194,6 +12252,8 @@ static const AVOption mov_options[] = {
+         .flags = AV_OPT_FLAG_DECODING_PARAM },
+     { "decryption_key", "The default media decryption key (hex)", OFFSET(decryption_default_key), AV_OPT_TYPE_BINARY, .flags = AV_OPT_FLAG_DECODING_PARAM },
+     { "decryption_keys", "The media decryption keys by KID (hex)", OFFSET(decryption_keys), AV_OPT_TYPE_DICT, .flags = AV_OPT_FLAG_DECODING_PARAM },
++    { "decryption_video_key", "The media decryption video key (hex)", OFFSET(decryption_video_key), AV_OPT_TYPE_BINARY, .flags = AV_OPT_FLAG_DECODING_PARAM },
++    { "decryption_audio_key", "The media decryption audio key (hex)", OFFSET(decryption_audio_key), AV_OPT_TYPE_BINARY, .flags = AV_OPT_FLAG_DECODING_PARAM },
+     { "enable_drefs", "Enable external track support.", OFFSET(enable_drefs), AV_OPT_TYPE_BOOL,
+         {.i64 = 0}, 0, 1, FLAGS },
+     { "max_stts_delta", "treat offsets above this value as invalid", OFFSET(max_stts_delta), AV_OPT_TYPE_INT, {.i64 = UINT_MAX-48000*10 }, 0, UINT_MAX, .flags = AV_OPT_FLAG_DECODING_PARAM },

@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:33 +0100
+Subject: [PATCH] avformat: pass tls_verify, ca_file, cert_file and key_file to
+ nested requests
+
+A player that sets tls_verify=0 (or a CA file / client certificate) for a
+stream got it only for the master playlist, the segments failed with
+certificate errors. verifyhost is not copied (segments are often on other
+hosts).
+
+Default behaviour: unchanged unless the caller sets these options:
+ffio_copy_url_options() copies them from the playlist connection to the
+variant playlists, keys and segments of HLS and DASH (only found when
+the playlist itself was loaded over https). The http class gets
+child_next to its tls connection; http options are still found first.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  6e8d4987cc avformat: pass tls_verify on to the connections of HLS and DASH segments (Masta2002)
+  6112025949 avformat/aviobuf: copy ca_file, cert_file and key_file to nested requests (Masta2002)
+
+Upstream-Status: Pending
+---
+ libavformat/aviobuf.c | 3 ++-
+ libavformat/http.c    | 9 +++++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/aviobuf.c b/libavformat/aviobuf.c
+index 9df088f5d0..b3d0da2fd6 100644
+--- a/libavformat/aviobuf.c
++++ b/libavformat/aviobuf.c
+@@ -993,7 +993,8 @@ void ffio_write_lines(AVIOContext *s, const unsigned char *buf, int size,
+ int ffio_copy_url_options(AVIOContext* pb, AVDictionary** avio_opts)
+ {
+     const char *opts[] = {
+-        "headers", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy", NULL };
++        "headers", "user_agent", "cookies", "http_proxy", "referer", "rw_timeout", "icy",
++        "tls_verify", "ca_file", "cert_file", "key_file", NULL };
+     const char **opt = opts;
+     uint8_t *buf = NULL;
+     int ret = 0;
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 35f886fba7..babfd1ca1b 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -2221,12 +2221,21 @@ static int http_get_short_seek(URLContext *h)
+     return ffurl_get_short_seek(s->hd);
+ }
+ 
++/* Expose the underlying connection (e.g. tls) as child, so that its
++ * options (e.g. tls_verify) can be read with AV_OPT_SEARCH_CHILDREN. */
++static void *http_child_next(void *obj, void *prev)
++{
++    HTTPContext *s = obj;
++    return prev ? NULL : s->hd;
++}
++
+ #define HTTP_CLASS(flavor)                          \
+ static const AVClass flavor ## _context_class = {   \
+     .class_name = # flavor,                         \
+     .item_name  = av_default_item_name,             \
+     .option     = http_options,                     \
+     .version    = LIBAVUTIL_VERSION_INT,            \
++    .child_next = http_child_next,                  \
+ }
+ 
+ #if CONFIG_HTTP_PROTOCOL

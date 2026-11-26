@@ -1,0 +1,863 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:07:18 +0100
+Subject: [PATCH] avformat/hls, avformat/dashdec: CENC (SAMPLE-AES-CTR)
+ segments and key requests
+
+struct key_info has room for 15 characters of the method now.
+cenc_decryption_key_url is passed to the mov demuxers of representations
+and playlists as decryption_key_url; dashdec passes cenc:pssh of
+ContentProtection, hls the data: URIs of CENC key tags as decryption_pssh
+and KEYID as decryption_kid. BYTERANGE runs end at a change of key tags.
+dashdec also passes the cenc:default_KID of ContentProtection as
+decryption_kid (most MPDs name the KID only there). The key URL may come
+from the manifest itself (cenc_decryption_key_url element of the MPD,
+#EXT-X-CENC-DECRYPTION-KEY-URL in a playlist; relative URLs are resolved
+against the manifest URL); it overrides the option.
+
+Left out of skyjet18 0c72c9c14d: its fftools/ffmpeg_demux.c hunk (the
+ffmpeg CLI adds the header "X-DRM-Api-Level: 2" to every input URL that
+starts with http://127.0.0.1, for ArchivCZSK); it changes the ffmpeg tool
+for every user and is not a demuxer change.
+
+Default behaviour: changed for HLS playlists with METHOD=SAMPLE-AES-CTR
+/ ISO-23001-7 (9.0.2 truncated the method and failed to open them; now
+they open, segments stay encrypted unless keys are passed in
+seg_format_options), METHOD=SAMPLE-AES with a Widevine/PlayReady
+KEYFORMAT (CENC, no Apple key request) and multi-DRM key tags (a
+FairPlay tag no longer replaces the CENC tag). New options
+cenc_decryption_key_url (hls, dash) and mov decryption_kid, all off by
+default; pssh, KEYID and the default_KID of the MPD are only collected
+with them. A manifest can set the key URL itself (non-standard MPD
+element cenc_decryption_key_url, HLS tag
+#EXT-X-CENC-DECRYPTION-KEY-URL), which then overrides the option: only
+streams that carry it are affected.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  80d1ade3ad avformat/hls: fMP4 segments in CENC (SAMPLE-AES-CTR) with the key in seg_format_options (Masta2002)
+  e60e4fc196 avformat/dashdec, avformat/hls: cenc_decryption_key_url for the segment demuxers (Masta2002)
+  760626db1b avformat/hls: pssh and KEYID of CENC key tags for the key requests (Masta2002)
+  581a34f1c3 avformat/hls: CENC key tags of a BYTERANGE part that continues the request (Masta2002)
+  0c72c9c14d dashdec+hls: take cenc_decryption_key_url from the manifest/playlist (skyjet18)
+  95f305c8b1 avformat/dashdec: forward default KID to mov parser (skyjet18)
+
+Upstream-Status: Pending
+---
+ doc/demuxers.texi     |  42 ++++++-
+ libavformat/dashdec.c | 126 +++++++++++++++++++
+ libavformat/hls.c     | 287 +++++++++++++++++++++++++++++++++++++++++-
+ libavformat/isom.h    |   1 +
+ libavformat/mov.c     |  32 ++++-
+ 5 files changed, 480 insertions(+), 8 deletions(-)
+
+diff --git a/doc/demuxers.texi b/doc/demuxers.texi
+index b00010257e..243e00d022 100644
+--- a/doc/demuxers.texi
++++ b/doc/demuxers.texi
+@@ -292,6 +292,17 @@ Default 16-byte key, in hex, to decrypt files encrypted using ISO Common Encrypt
+ Dictionary of 16-byte key ID => 16-byte key, both in hex, to decrypt files encrypted using ISO Common Encryption
+ (CENC/AES-128 CTR; ISO/IEC 23001-7).
+ 
++@item cenc_decryption_key_url
++URL template that the demuxers of the representations open for the key of a key ID
++that @option{cenc_decryption_keys} does not have; see @option{decryption_key_url} of
++the mov demuxer. The requests go through the @code{io_open} callback of this
++context; every key ID is requested once for the whole stream. The @code{cenc:pssh}
++boxes of the @code{ContentProtection} elements of the AdaptationSet and the
++Representation are part of @code{@{pssh@}}.
++The MPD may also provide a @code{cenc_decryption_key_url} element, which
++overrides this option. Relative URLs in that element are resolved against the
++manifest URL after redirects.
++
+ @item dash_subtitle_default_discard
+ Initially discard all manifest subtitle representations, including unprobed
+ streams. Disabled by default. Interactive players can enable this before
+@@ -632,9 +643,33 @@ Use HTTP partial requests for downloading HTTP segments.
+ @item seg_format_options
+ Set options for the demuxer of media segments using a list of key=value pairs separated by @code{:}.
+ 
++fMP4 segments encrypted with ISO Common Encryption (cenc-aes-ctr,
++@code{#EXT-X-KEY:METHOD=SAMPLE-AES-CTR} or @code{ISO-23001-7}, e.g. Widevine or PlayReady;
++also cbcs, @code{METHOD=SAMPLE-AES} with a Widevine or PlayReady @code{KEYFORMAT}) are
++decrypted by the mov demuxer when the key is passed on here, as
++@code{decryption_key=@var{key}} or, by KID, @code{decryption_keys=@var{kid}=@var{key}}
++(one KID; both in hex). The KEY tag itself is not used for these; without one
++of the options a warning is logged and the packets stay encrypted.
++
+ @item seg_max_retry
+ Maximum number of times to reload a segment on error, useful when segment skip on network error is not desired.
+ Default value is 0.
++
++@item cenc_decryption_key_url
++URL template that the mov demuxer of fMP4 segments in CENC opens for the key of a key ID it
++has no key for; see @option{decryption_key_url} of the mov demuxer. The requests go through
++the @code{io_open} callback of this context; every key ID is requested once.
++The @code{#EXT-X-CENC-DECRYPTION-KEY-URL} playlist tag overrides this option.
++Relative URLs in the tag are resolved against the URL of the playlist containing
++it, after redirects.
++
++The @code{EXT-X-KEY} tags of these segments are part of the request: the @code{data:} URI of a
++tag whose @code{KEYFORMAT} is a DRM system (@code{urn:uuid:@var{system id}}, e.g. Widevine, or
++@code{com.microsoft.playready}) is a @code{pssh} box in @code{@{pssh@}} (a PlayReady object is
++put into a box of its system), and the @code{KEYID} is the key ID of samples whose @code{tenc}
++box has none (all zeros). The tags in front of a segment apply to its samples, so after a key
++change in the playlist the request for the new key ID has the tags of the new key. A tag of
++another system next to them (FairPlay) is ignored.
+ @end table
+ 
+ @section image2
+@@ -1000,7 +1035,12 @@ local file only allows @code{file,crypto,data}.
+ 
+ @item decryption_pssh
+ @code{pssh} boxes in base64, separated by commas, that are added to @code{@{pssh@}} of
+-@option{decryption_key_url}. Set by the DASH demuxer from the manifest.
++@option{decryption_key_url}. Set by the DASH and HLS demuxers from the manifest.
++
++@item decryption_kid
++Key ID, 32 hex digits, of the samples whose key ID is all zeros, for @option{decryption_keys}
++and @option{decryption_key_url}. Set by the HLS demuxer from the @code{KEYID} of the
++@code{EXT-X-KEY} tags.
+ 
+ @item max_stts_delta
+ Very high sample deltas written in a trak's stts box may occasionally be intended but usually they are written in
+diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
+index e63c45d9b4..9da68dc169 100644
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -27,6 +27,7 @@
+ #include "libavutil/opt.h"
+ #include "libavutil/time.h"
+ #include "libavutil/parseutils.h"
++#include "libavutil/uuid.h"
+ #include "internal.h"
+ #include "avio_internal.h"
+ #include "dash.h"
+@@ -137,6 +138,8 @@ struct representation {
+ 
+     char *cenc_decryption_key;
+     char *cenc_decryption_keys;
++    char *cenc_pssh; /* base64 pssh boxes of the ContentProtection elements, comma separated */
++    char *cenc_kid; /* default_KID of a ContentProtection element, as hex */
+     enum AVMediaType type;
+ };
+ 
+@@ -183,6 +186,7 @@ typedef struct DASHContext {
+     char *cenc_decryption_keys;
+     char *cenc_decryption_video_key;
+     char *cenc_decryption_audio_key;
++    char *cenc_decryption_key_url;
+     int audioRepIdx;
+     int videoRepIdx;
+     int audio_rep_index;
+@@ -440,6 +444,8 @@ static void free_representation(struct representation *pls)
+     av_freep(&pls->id);
+     av_freep(&pls->cenc_decryption_key);
+     av_freep(&pls->cenc_decryption_keys);
++    av_freep(&pls->cenc_pssh);
++    av_freep(&pls->cenc_kid);
+     av_freep(&pls);
+ }
+ 
+@@ -764,6 +770,76 @@ static xmlNodePtr find_child_node_by_name(xmlNodePtr rootnode, const char *noden
+     return NULL;
+ }
+ 
++/**
++ * Add the cenc:pssh boxes (base64) of the ContentProtection elements of node
++ * to the comma separated list *pssh, each box once.
++ */
++static int add_content_protection_pssh(char **pssh, xmlNodePtr node)
++{
++    for (xmlNodePtr cp = node ? xmlFirstElementChild(node) : NULL; cp; cp = xmlNextElementSibling(cp)) {
++        if (av_strcasecmp(cp->name, "ContentProtection"))
++            continue;
++        for (xmlNodePtr box = xmlFirstElementChild(cp); box; box = xmlNextElementSibling(box)) {
++            char *text, *b64, *joined;
++            int len = 0;
++
++            if (av_strcasecmp(box->name, "pssh"))
++                continue;
++            text = xmlNodeGetContent(box);
++            if (!text)
++                continue;
++            b64 = av_strdup(text);
++            xmlFree(text);
++            if (!b64)
++                return AVERROR(ENOMEM);
++            for (char *r = b64; *r; r++)
++                if (!av_isspace(*r))
++                    b64[len++] = *r;
++            b64[len] = 0;
++            if (!len || (*pssh && strstr(*pssh, b64))) {
++                av_free(b64);
++                continue;
++            }
++            joined = *pssh ? av_asprintf("%s,%s", *pssh, b64) : av_strdup(b64);
++            av_free(b64);
++            if (!joined)
++                return AVERROR(ENOMEM);
++            av_free(*pssh);
++            *pssh = joined;
++        }
++    }
++    return 0;
++}
++
++static int add_content_protection_kid(AVFormatContext *s, char **kid, xmlNodePtr node)
++{
++    for (xmlNodePtr cp = node ? xmlFirstElementChild(node) : NULL; cp; cp = xmlNextElementSibling(cp)) {
++        AVUUID kid_bytes;
++        char kid_hex[AV_UUID_LEN * 2 + 1];
++        xmlChar *default_kid;
++
++        if (av_strcasecmp(cp->name, "ContentProtection") || *kid)
++            continue;
++        default_kid = xmlGetNsProp(cp, "default_KID", "urn:mpeg:cenc:2013");
++        if (!default_kid)
++            default_kid = xmlGetProp(cp, "default_KID");
++        if (!default_kid)
++            continue;
++        if (av_uuid_parse((const char *)default_kid, kid_bytes)) {
++            av_log(s, AV_LOG_WARNING, "Invalid cenc:default_KID '%s'\n", default_kid);
++            xmlFree(default_kid);
++            continue;
++        }
++        ff_data_to_hex(kid_hex, kid_bytes, AV_UUID_LEN, 1);
++        kid_hex[sizeof(kid_hex) - 1] = 0;
++        *kid = av_strdup(kid_hex);
++        xmlFree(default_kid);
++        if (!*kid)
++            return AVERROR(ENOMEM);
++    }
++    return 0;
++}
++
+ static enum AVMediaType get_content_type(xmlNodePtr node)
+ {
+     enum AVMediaType type = AVMEDIA_TYPE_UNKNOWN;
+@@ -1210,6 +1286,13 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
+             goto enomem;
+     }
+ 
++    if (c->cenc_decryption_key_url &&
++        (add_content_protection_pssh(&rep->cenc_pssh, adaptionset_node) < 0 ||
++         add_content_protection_pssh(&rep->cenc_pssh, representation_node) < 0 ||
++         add_content_protection_kid(s, &rep->cenc_kid, representation_node) < 0 ||
++         add_content_protection_kid(s, &rep->cenc_kid, adaptionset_node) < 0))
++        goto enomem;
++
+     baseurl_nodes[0] = mpd_baseurl_node;
+     baseurl_nodes[1] = period_baseurl_node;
+     baseurl_nodes[2] = adaptionset_baseurl_node;
+@@ -1686,6 +1769,38 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
+                 }
+             } else if (!av_strcasecmp(node->name, "ProgramInformation")) {
+                 parse_programinformation(s, node);
++            } else if (!av_strcasecmp(node->name, "cenc_decryption_key_url")) {
++                /* the manifest takes priority over the option */
++                val = xmlNodeGetContent(node);
++                if (val && *val) {
++                    size_t base_len = c->base_url ? strlen(c->base_url) : 0;
++                    size_t val_len = strlen(val);
++                    char *key_url;
++
++                    if (!c->base_url || base_len >= INT_MAX ||
++                        val_len >= INT_MAX - base_len - 1) {
++                        xmlFree(val);
++                        ret = AVERROR(ENOMEM);
++                        goto cleanup;
++                    }
++                    key_url = av_malloc(base_len + val_len + 2);
++                    if (!key_url) {
++                        xmlFree(val);
++                        ret = AVERROR(ENOMEM);
++                        goto cleanup;
++                    }
++                    ret = ff_make_absolute_url(key_url, base_len + val_len + 2,
++                                               c->base_url, val);
++                    if (ret < 0) {
++                        av_log(s, AV_LOG_ERROR, "Invalid manifest key URL '%s'\n", val);
++                        av_free(key_url);
++                        xmlFree(val);
++                        goto cleanup;
++                    }
++                    av_free(c->cenc_decryption_key_url);
++                    c->cenc_decryption_key_url = key_url;
++                }
++                xmlFree(val);
+             }
+             node = xmlNextElementSibling(node);
+         }
+@@ -2666,6 +2781,15 @@ static int reopen_demux_for_component(AVFormatContext *s, struct representation
+ 
+     pls->ctx->pb = &pls->pb.pub;
+     pls->ctx->io_open  = nested_io_open;
++    ffformatcontext(pls->ctx)->cenc_key_parent = s;
++
++    if (c->cenc_decryption_key_url) {
++        av_dict_set(&in_fmt_opts, "decryption_key_url", c->cenc_decryption_key_url, 0);
++        if (pls->cenc_pssh)
++            av_dict_set(&in_fmt_opts, "decryption_pssh", pls->cenc_pssh, 0);
++        if (pls->cenc_kid)
++            av_dict_set(&in_fmt_opts, "decryption_kid", pls->cenc_kid, 0);
++    }
+ 
+     if (pls->cenc_decryption_key)
+         av_dict_set(&in_fmt_opts, "decryption_key", pls->cenc_decryption_key, 0);
+@@ -3497,6 +3621,8 @@ static const AVOption dash_options[] = {
+     { "cenc_decryption_keys", "Media decryption keys by KID (hex)", OFFSET(cenc_decryption_keys), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
+     { "cenc_decryption_video_key", "Media decryption video key scheme_cenc (hex)", OFFSET(cenc_decryption_video_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
+     { "cenc_decryption_audio_key", "Media decryption audio key scheme_cenc (hex)", OFFSET(cenc_decryption_audio_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
++    { "cenc_decryption_key_url", "URL that is opened for the key of a KID cenc_decryption_keys does not have ({kid}, {type}, {pssh}; see decryption_key_url of the mov demuxer)",
++        OFFSET(cenc_decryption_key_url), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, .flags = FLAGS },
+     { "live_delay", "distance to the live edge in seconds when starting a live stream (0 = automatic)", OFFSET(live_delay), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 3600, .flags = FLAGS },
+     { "dash_subtitle_default_discard", "Initially discard all subtitle representations until selected by the caller", OFFSET(subtitle_default_discard), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, .flags = FLAGS },
+     { "http_persistent", "Use persistent HTTP connections", OFFSET(http_persistent), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, .flags = FLAGS },
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 8d5f5317af..1bcd79feef 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -33,12 +33,14 @@
+ #include "libavutil/aes.h"
+ #include "libavutil/avstring.h"
+ #include "libavutil/avassert.h"
++#include "libavutil/base64.h"
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/mathematics.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/dict.h"
+ #include "libavutil/time.h"
++#include "libavutil/uuid.h"
+ #include "avformat.h"
+ #include "demux.h"
+ #include "internal.h"
+@@ -87,12 +89,22 @@ struct segment {
+     char *key;
+     enum KeyType key_type;
+     uint8_t iv[16];
++    /* index of the CENC key tags in playlist.cenc_key_tags, -1 if none */
++    int cenc_key_tags;
+     /* associated Media Initialization Section, treated as a segment */
+     struct segment *init_section;
+ };
+ 
+ struct rendition;
+ 
++/* What the CENC key tags in front of a segment carry for the key requests of
++ * the mov demuxer (cenc_decryption_key_url): the pssh boxes of their data:
++ * URIs and the KEYID. */
++struct cenc_key_tags {
++    char *pssh;     /* base64 pssh boxes, comma separated, or NULL */
++    char kid[33];   /* KEYID, 32 lowercase hex digits, or empty */
++};
++
+ enum PlaylistType {
+     PLS_TYPE_UNSPECIFIED,
+     PLS_TYPE_EVENT,
+@@ -193,6 +205,13 @@ struct playlist {
+     char key_url[MAX_URL_SIZE];
+     uint8_t key[16];
+ 
++    /* The distinct CENC key tag sets of the playlist (only collected with
++     * cenc_decryption_key_url) and the one passed to the segment demuxer,
++     * as index + 1 (0: none). */
++    struct cenc_key_tags **cenc_key_tags;
++    int n_cenc_key_tags;
++    int cenc_key_tags_applied;
++
+     /* ID3 timestamp handling (elementary audio streams have ID3 timestamps
+      * (and possibly other ID3 tags) in the beginning of each segment) */
+     int is_id3_timestamped; /* -1: not yet known */
+@@ -296,6 +315,7 @@ typedef struct HLSContext {
+     AVIOInterruptCB *interrupt_callback;
+     AVDictionary *avio_opts;
+     AVDictionary *seg_format_opts;
++    char *cenc_decryption_key_url;
+     char *allowed_extensions;
+     char *allowed_segment_extensions;
+     int extension_picky;
+@@ -306,6 +326,7 @@ typedef struct HLSContext {
+     int http_multiple;
+     int http_seekable;
+     int seg_max_retry;
++    int cenc_logged; /* the notice about CENC encrypted segments was logged */
+     AVIOContext *playlist_pb;
+     HLSCryptoContext  crypto_ctx;
+     int hls_quality_mode;
+@@ -351,6 +372,11 @@ static void free_playlist_list(HLSContext *c)
+         struct playlist *pls = c->playlists[i];
+         free_segment_list(pls);
+         free_init_section_list(pls);
++        for (int j = 0; j < pls->n_cenc_key_tags; j++) {
++            av_freep(&pls->cenc_key_tags[j]->pssh);
++            av_freep(&pls->cenc_key_tags[j]);
++        }
++        av_freep(&pls->cenc_key_tags);
+         av_freep(&pls->main_streams);
+         av_freep(&pls->associated_streams);
+         av_freep(&pls->renditions);
+@@ -488,8 +514,10 @@ static void handle_variant_args(void *context, const char *key,
+ 
+ struct key_info {
+      char uri[MAX_URL_SIZE];
+-     char method[11];
++     char method[16]; /* the longest: SAMPLE-AES-CTR, ISO-23001-7 */
+      char iv[35];
++     char keyformat[64];
++     char keyid[35];
+ };
+ 
+ static void handle_key_args(void *context, const char *key,
+@@ -505,7 +533,127 @@ static void handle_key_args(void *context, const char *key,
+     } else if (!strncmp(key, "IV=", key_len)) {
+         *dest     =        info->iv;
+         *dest_len = sizeof(info->iv);
++    } else if (!strncmp(key, "KEYFORMAT=", key_len)) {
++        *dest     =        info->keyformat;
++        *dest_len = sizeof(info->keyformat);
++    } else if (!strncmp(key, "KEYID=", key_len)) {
++        *dest     =        info->keyid;
++        *dest_len = sizeof(info->keyid);
++    }
++}
++
++/**
++ * The system ID of the DRM system a KEYFORMAT names, if it is one that uses
++ * ISO Common Encryption: urn:uuid:<system ID> (Widevine, PlayReady, ...) or
++ * com.microsoft.playready. Not identity, not FairPlay.
++ */
++static int cenc_keyformat_system_id(const char *keyformat, AVUUID system_id)
++{
++    static const AVUUID playready = {
++        0x9a, 0x04, 0xf0, 0x79, 0x98, 0x40, 0x42, 0x86,
++        0xab, 0x92, 0xe6, 0x5b, 0xe0, 0x88, 0x5f, 0x95
++    };
++
++    if (!av_strcasecmp(keyformat, "com.microsoft.playready")) {
++        av_uuid_copy(system_id, playready);
++        return 1;
++    }
++    return av_strncasecmp(keyformat, "urn:uuid:", 9) ? 0 :
++           !av_uuid_parse(keyformat + 9, system_id);
++}
++
++/**
++ * Add what a CENC key tag carries for the key requests: the KEYID, and the
++ * data: URI as a pssh box. The URI of a Widevine tag is a whole pssh box,
++ * the one of a PlayReady tag the PlayReady object, which is put into a pssh
++ * box of its system. Anything else in the URI (a license server URL) is not
++ * for the key request.
++ */
++static int cenc_key_tag_add(const struct key_info *info, const AVUUID system_id,
++                            char **pssh, char *kid)
++{
++    const char *data = info->uri, *comma;
++    uint8_t *buf, *box;
++    char *b64, *joined;
++    int size, box_size;
++
++    if (!kid[0] && !av_strncasecmp(info->keyid, "0x", 2) && strlen(info->keyid) == 34) {
++        int i;
++        for (i = 2; i < 34 && av_isxdigit(info->keyid[i]); i++)
++            kid[i - 2] = av_tolower(info->keyid[i]);
++        kid[i == 34 ? 32 : 0] = 0;
++    }
++
++    if (av_strncasecmp(data, "data:", 5) || !(comma = strchr(data, ',')) ||
++        comma - data < 12 || av_strncasecmp(comma - 7, ";base64", 7))
++        return 0;
++    data = comma + 1;
++    size = AV_BASE64_DECODE_SIZE(strlen(data));
++    buf = av_malloc(size + 32);
++    if (!buf)
++        return AVERROR(ENOMEM);
++    size = av_base64_decode(buf + 32, data, size);
++    box = buf + 32;
++    box_size = size;
++    if (size <= 0) {
++        av_free(buf);
++        return 0;
++    }
++    if (size < 32 || AV_RB32(box) != size || AV_RL32(box + 4) != MKTAG('p','s','s','h')) {
++        /* the data of the system: a version 0 box around it */
++        box = buf;
++        box_size = size + 32;
++        AV_WB32(box, box_size);
++        AV_WL32(box + 4, MKTAG('p','s','s','h'));
++        AV_WB32(box + 8, 0);
++        memcpy(box + 12, system_id, 16);
++        AV_WB32(box + 28, size);
++    }
++
++    b64 = av_malloc(AV_BASE64_SIZE(box_size));
++    if (!b64) {
++        av_free(buf);
++        return AVERROR(ENOMEM);
++    }
++    av_base64_encode(b64, AV_BASE64_SIZE(box_size), box, box_size);
++    av_free(buf);
++    if (*pssh && strstr(*pssh, b64)) {
++        av_free(b64);
++        return 0;
++    }
++    joined = *pssh ? av_asprintf("%s,%s", *pssh, b64) : av_strdup(b64);
++    av_free(b64);
++    if (!joined)
++        return AVERROR(ENOMEM);
++    av_free(*pssh);
++    *pssh = joined;
++    return 0;
++}
++
++/* The index of the set of CENC key tags in pls->cenc_key_tags, added if new. */
++static int cenc_key_tags_index(struct playlist *pls, const char *pssh, const char *kid)
++{
++    struct cenc_key_tags *tags;
++
++    for (int i = 0; i < pls->n_cenc_key_tags; i++) {
++        tags = pls->cenc_key_tags[i];
++        if (!strcmp(tags->kid, kid) && !strcmp(tags->pssh ? tags->pssh : "", pssh ? pssh : ""))
++            return i;
+     }
++    tags = av_mallocz(sizeof(*tags));
++    if (!tags)
++        return AVERROR(ENOMEM);
++    if (pssh && !(tags->pssh = av_strdup(pssh))) {
++        av_free(tags);
++        return AVERROR(ENOMEM);
++    }
++    av_strlcpy(tags->kid, kid, sizeof(tags->kid));
++    if (av_dynarray_add_nofree(&pls->cenc_key_tags, &pls->n_cenc_key_tags, tags) < 0) {
++        av_free(tags->pssh);
++        av_free(tags);
++        return AVERROR(ENOMEM);
++    }
++    return pls->n_cenc_key_tags - 1;
+ }
+ 
+ struct init_section_info {
+@@ -995,6 +1143,11 @@ static int parse_playlist(HLSContext *c, const char *url,
+     int discontinuity = 0;
+     int discontinuity_sequence_seen = 0;
+     int segment_seen = 0;
++    /* The KEY tags since the last segment are one set, one tag per DRM
++     * system. What the CENC tags of the set carry for the key requests: */
++    int key_tags_open = 0, cenc_in_set = 0;
++    char *cenc_pssh = NULL;
++    char cenc_kid[33] = "";
+ 
+     if (is_http && !in && c->http_persistent && c->playlist_pb) {
+         in = c->playlist_pb;
+@@ -1064,13 +1217,60 @@ static int parse_playlist(HLSContext *c, const char *url,
+             ff_parse_key_value(ptr, handle_variant_args, &variant_info);
+         } else if (av_strstart(line, "#EXT-X-KEY:", &ptr)) {
+             struct key_info info = {{0}};
++            AVUUID system_id = { 0 };
++            int has_system, is_cenc;
+             ff_parse_key_value(ptr, handle_key_args, &info);
++            if (!key_tags_open) {
++                av_freep(&cenc_pssh);
++                cenc_kid[0] = 0;
++                cenc_in_set = 0;
++                key_tags_open = 1;
++            }
++            has_system = cenc_keyformat_system_id(info.keyformat, system_id);
++            /* SAMPLE-AES with a Widevine or PlayReady KEYFORMAT is cbcs of
++             * fMP4 segments, which the mov demuxer decrypts as well */
++            is_cenc = !strcmp(info.method, "SAMPLE-AES-CTR") ||
++                      !strcmp(info.method, "ISO-23001-7") ||
++                      (!strcmp(info.method, "SAMPLE-AES") && has_system);
++            /* A tag of another DRM system next to a CENC tag of the same
++             * segments (FairPlay with skd://) does not replace it. */
++            if (!is_cenc && cenc_in_set && info.keyformat[0] &&
++                strcmp(info.keyformat, "identity"))
++                continue;
++            if (!strcmp(info.method, "NONE")) {
++                av_freep(&cenc_pssh);
++                cenc_kid[0] = 0;
++                cenc_in_set = 0;
++            }
+             key_type = KEY_NONE;
+             has_iv = 0;
+             if (!strcmp(info.method, "AES-128"))
+                 key_type = KEY_AES_128;
+-            if (!strcmp(info.method, "SAMPLE-AES"))
++            if (!strcmp(info.method, "SAMPLE-AES") && !is_cenc)
+                 key_type = KEY_SAMPLE_AES;
++            if (is_cenc) {
++                /* ISO Common Encryption (cenc) of fMP4 segments: the KEY
++                 * tag names a DRM system, there is no key to load here. The
++                 * mov demuxer of the segments decrypts them with the key
++                 * passed in seg_format_options, or requests it with
++                 * cenc_decryption_key_url, which gets the pssh boxes and
++                 * the KEYID of the tags. */
++                cenc_in_set = 1;
++                if (c->cenc_decryption_key_url && *c->cenc_decryption_key_url) {
++                    ret = cenc_key_tag_add(&info, system_id, &cenc_pssh, cenc_kid);
++                    if (ret < 0)
++                        goto fail;
++                }
++                if (!c->cenc_logged) {
++                    int has_key = av_dict_get(c->seg_format_opts, "decryption_key", NULL, 0) ||
++                                  av_dict_get(c->seg_format_opts, "decryption_keys", NULL, 0) ||
++                                  (c->cenc_decryption_key_url && *c->cenc_decryption_key_url);
++                    av_log(c->ctx, has_key ? AV_LOG_VERBOSE : AV_LOG_WARNING,
++                           "Segments are encrypted with %s (CENC)%s\n", info.method,
++                           has_key ? "" : ", no decryption_key or decryption_keys in seg_format_options");
++                    c->cenc_logged = 1;
++                }
++            }
+             if (!av_strncasecmp(info.iv, "0x", 2)) {
+                 ff_hex_to_data(iv, info.iv + 2);
+                 has_iv = 1;
+@@ -1133,6 +1333,31 @@ static int parse_playlist(HLSContext *c, const char *url,
+                 pls->type = PLS_TYPE_EVENT;
+             else if (!strcmp(ptr, "VOD"))
+                 pls->type = PLS_TYPE_VOD;
++        } else if (av_strstart(line, "#EXT-X-CENC-DECRYPTION-KEY-URL:", &ptr)) {
++            /* takes priority over the cenc_decryption_key_url option */
++            if (*ptr) {
++                size_t base_len = strlen(url);
++                size_t val_len = strlen(ptr);
++                char *key_url;
++
++                if (base_len >= INT_MAX || val_len >= INT_MAX - base_len - 1) {
++                    ret = AVERROR(ENOMEM);
++                    goto fail;
++                }
++                key_url = av_malloc(base_len + val_len + 2);
++                if (!key_url) {
++                    ret = AVERROR(ENOMEM);
++                    goto fail;
++                }
++                ret = ff_make_absolute_url(key_url, base_len + val_len + 2, url, ptr);
++                if (ret < 0) {
++                    av_log(c->ctx, AV_LOG_ERROR, "Invalid playlist key URL '%s'\n", ptr);
++                    av_free(key_url);
++                    goto fail;
++                }
++                av_free(c->cenc_decryption_key_url);
++                c->cenc_decryption_key_url = key_url;
++            }
+         } else if (av_strstart(line, "#EXT-X-MAP:", &ptr)) {
+             struct init_section_info info = {{0}};
+             ret = ensure_playlist(c, &pls, url);
+@@ -1234,14 +1459,24 @@ static int parse_playlist(HLSContext *c, const char *url,
+             }
+             if (is_segment) {
+                 struct segment *seg;
++                int cenc_tags = -1;
+                 ret = ensure_playlist(c, &pls, url);
+                 if (ret < 0)
+                     goto fail;
++                key_tags_open = 0;
++                if (cenc_pssh || cenc_kid[0]) {
++                    cenc_tags = cenc_key_tags_index(pls, cenc_pssh, cenc_kid);
++                    if (cenc_tags < 0) {
++                        ret = cenc_tags;
++                        goto fail;
++                    }
++                }
+                 seg = av_malloc(sizeof(struct segment));
+                 if (!seg) {
+                     ret = AVERROR(ENOMEM);
+                     goto fail;
+                 }
++                seg->cenc_key_tags = cenc_tags;
+                 if (has_iv) {
+                     memcpy(seg->iv, iv, sizeof(iv));
+                 } else {
+@@ -1348,6 +1583,7 @@ static int parse_playlist(HLSContext *c, const char *url,
+ 
+ fail:
+     av_free(new_url);
++    av_free(cenc_pssh);
+     if (close_in)
+         ff_format_io_close(c->ctx, &in);
+     c->ctx->ctx_flags = c->ctx->ctx_flags & ~(unsigned)AVFMTCTX_UNSEEKABLE;
+@@ -1461,7 +1697,8 @@ static struct segment *next_segment(struct playlist *pls)
+ /* True if 'next' is an unencrypted byte range that directly follows 'cur' in
+  * the same resource and ends within the range requested up to 'end', so that
+  * it is read on from the input of 'cur' (i.e. consecutive EXT-X-BYTERANGE
+- * segments). */
++ * segments). A segment with other CENC key tags is opened on its own, so
++ * that cenc_key_tags_apply() passes its tags before it is read. */
+ static int segment_continues(const struct segment *cur,
+                              const struct segment *next, int64_t end)
+ {
+@@ -1471,6 +1708,7 @@ static int segment_continues(const struct segment *cur,
+            next->url_offset + next->size <= end &&
+            cur->key_type == KEY_NONE && next->key_type == KEY_NONE &&
+            next->init_section == cur->init_section &&
++           next->cenc_key_tags == cur->cenc_key_tags &&
+            !next->discontinuity &&
+            !strcmp(next->url, cur->url);
+ }
+@@ -1849,6 +2087,31 @@ cleanup:
+     return ret;
+ }
+ 
++/**
++ * Pass the pssh boxes and the KEYID of the CENC key tags of seg to the mov
++ * demuxer of the playlist (decryption_pssh, decryption_kid) when they differ
++ * from the ones it has, so that a key it requests for the samples of seg
++ * gets the ones of seg (key rotation in the playlist). The segment is
++ * opened before the demuxer reads a sample of it.
++ */
++static void cenc_key_tags_apply(HLSContext *c, struct playlist *pls, const struct segment *seg)
++{
++    const struct cenc_key_tags *tags;
++    int idx;
++
++    if (!seg || !c->cenc_decryption_key_url || !*c->cenc_decryption_key_url ||
++        !pls->ctx || !pls->ctx->iformat || !pls->ctx->priv_data ||
++        !strstr(pls->ctx->iformat->name, "mov"))
++        return;
++    idx = seg->cenc_key_tags + 1;
++    if (idx == pls->cenc_key_tags_applied)
++        return;
++    tags = idx ? pls->cenc_key_tags[idx - 1] : NULL;
++    av_opt_set(pls->ctx->priv_data, "decryption_pssh", tags && tags->pssh ? tags->pssh : "", 0);
++    av_opt_set(pls->ctx->priv_data, "decryption_kid", tags ? tags->kid : "", 0);
++    pls->cenc_key_tags_applied = idx;
++}
++
+ static int update_init_section(struct playlist *pls, struct segment *seg)
+ {
+     static const int max_init_section_size = 1024*1024;
+@@ -2130,6 +2393,8 @@ restart:
+         if (ret)
+             return ret;
+ 
++        cenc_key_tags_apply(c, v, seg);
++
+         if (c->http_multiple == 1 && v->input_next_requested) {
+             FFSWAP(AVIOContext *, v->input, v->input_next);
+             FFSWAP(int64_t, v->input_end, v->input_next_end);
+@@ -3054,6 +3319,7 @@ static int hls_read_header(AVFormatContext *s)
+ 
+         if (!(pls->ctx = avformat_alloc_context()))
+             return AVERROR(ENOMEM);
++        ffformatcontext(pls->ctx)->cenc_key_parent = s;
+ 
+         if (pls->n_segments == 0)
+             continue;
+@@ -3192,6 +3458,19 @@ static int hls_read_header(AVFormatContext *s)
+             return ret;
+ 
+         av_dict_copy(&options, c->seg_format_opts, 0);
++        if (c->cenc_decryption_key_url && *c->cenc_decryption_key_url && strstr(in_fmt->name, "mov")) {
++            /* the key tags of the segment the demuxer reads first */
++            const struct segment *first = current_segment(pls);
++            av_dict_set(&options, "decryption_key_url", c->cenc_decryption_key_url, 0);
++            if (first && first->cenc_key_tags >= 0) {
++                const struct cenc_key_tags *tags = pls->cenc_key_tags[first->cenc_key_tags];
++                if (tags->pssh)
++                    av_dict_set(&options, "decryption_pssh", tags->pssh, 0);
++                if (tags->kid[0])
++                    av_dict_set(&options, "decryption_kid", tags->kid, 0);
++                pls->cenc_key_tags_applied = first->cenc_key_tags + 1;
++            }
++        }
+ 
+         ret = avformat_open_input(&pls->ctx, pls->segments[0]->url, in_fmt, &options);
+         av_dict_free(&options);
+@@ -3871,6 +4150,8 @@ static const AVOption hls_options[] = {
+         OFFSET(http_multiple), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, FLAGS},
+     {"http_seekable", "Use HTTP partial requests, 0 = disable, 1 = enable, -1 = auto",
+         OFFSET(http_seekable), AV_OPT_TYPE_BOOL, { .i64 = -1}, -1, 1, FLAGS},
++    {"cenc_decryption_key_url", "URL that is opened for the key of a KID of fMP4 segments in CENC ({kid}, {type}, {pssh}; see decryption_key_url of the mov demuxer)",
++        OFFSET(cenc_decryption_key_url), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS},
+     {"seg_format_options", "Set options for segment demuxer",
+         OFFSET(seg_format_opts), AV_OPT_TYPE_DICT, {.str = NULL}, 0, 0, FLAGS},
+     {"seg_max_retry", "Maximum number of times to reload a segment on error.",
+diff --git a/libavformat/isom.h b/libavformat/isom.h
+index 465791b877..74427150b4 100644
+--- a/libavformat/isom.h
++++ b/libavformat/isom.h
+@@ -397,6 +397,7 @@ typedef struct MOVContext {
+     AVDictionary* decryption_keys;
+     char *decryption_key_url;
+     char *decryption_pssh;
++    char *decryption_kid;
+     unsigned heif_icc_profile_items;
+ } MOVContext;
+ 
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 1d32e564d3..537b2e3a6a 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -8643,10 +8643,29 @@ static int cenc_request_key(MOVContext *c, MOVStreamContext *sc, const uint8_t *
+     return 0;
+ }
+ 
++/**
++ * The KID of a sample. A sample whose KID is all zeros (tenc without a KID)
++ * has the one given with decryption_kid (from the KEYID of the HLS playlist).
++ */
++static const uint8_t *cenc_sample_kid(const MOVContext *c, const AVEncryptionInfo *sample, uint8_t *buf)
++{
++    static const uint8_t zero[16];
++
++    if (sample->key_id_size == 16 && !memcmp(sample->key_id, zero, 16) &&
++        c->decryption_kid && strlen(c->decryption_kid) == 32 &&
++        strspn(c->decryption_kid, "0123456789abcdefABCDEF") == 32) {
++        ff_hex_to_data(buf, c->decryption_kid);
++        return buf;
++    }
++    return sample->key_id;
++}
++
+ static int get_key_from_kid(uint8_t* out, int len, MOVContext *c, MOVStreamContext *sc, AVEncryptionInfo *sample) {
+     AVDictionaryEntry *key_entry_hex;
+     char kid_hex[16*2+1];
+     size_t key_entry_len;
++    uint8_t kid_buf[16];
++    const uint8_t *kid;
+     int ret;
+ 
+     if (c->decryption_default_key && c->decryption_default_key_len != len) {
+@@ -8670,12 +8689,13 @@ static int get_key_from_kid(uint8_t* out, int len, MOVContext *c, MOVStreamConte
+         return -1;
+     }
+ 
+-    ff_data_to_hex(kid_hex, sample->key_id, 16, 1);
++    kid = cenc_sample_kid(c, sample, kid_buf);
++    ff_data_to_hex(kid_hex, kid, 16, 1);
+     key_entry_hex = av_dict_get(c->decryption_keys, kid_hex, NULL, AV_DICT_DONT_STRDUP_KEY|AV_DICT_DONT_STRDUP_VAL);
+ 
+     if (!key_entry_hex && c->decryption_key_url) {
+         /* the default key is the answer to a KID that has none */
+-        ret = cenc_request_key(c, sc, sample->key_id, out, len);
++        ret = cenc_request_key(c, sc, kid, out, len);
+         if (ret != AVERROR(EACCES) || !c->decryption_default_key)
+             return ret;
+     }
+@@ -9008,13 +9028,15 @@ static int cenc_decrypt(MOVContext *c, MOVStreamContext *sc, AVEncryptionInfo *s
+      * is decrypted. A sample with another KID (key rotation, a new tenc after
+      * a switch of the initialization segment) needs the key of its KID. */
+     if (sample->key_id_size == sizeof(sc->cenc.key_id)) {
++        uint8_t kid_buf[16];
++        const uint8_t *kid = cenc_sample_kid(c, sample, kid_buf);
+         if ((sc->cenc.aes_ctr || sc->cenc.aes_ctx) &&
+-            memcmp(sc->cenc.key_id, sample->key_id, sizeof(sc->cenc.key_id))) {
++            memcmp(sc->cenc.key_id, kid, sizeof(sc->cenc.key_id))) {
+             av_aes_ctr_free(sc->cenc.aes_ctr);
+             sc->cenc.aes_ctr = NULL;
+             av_freep(&sc->cenc.aes_ctx);
+         }
+-        memcpy(sc->cenc.key_id, sample->key_id, sizeof(sc->cenc.key_id));
++        memcpy(sc->cenc.key_id, kid, sizeof(sc->cenc.key_id));
+     }
+ 
+     if (sample->scheme == MKBETAG('c','e','n','c') && !sample->crypt_byte_block && !sample->skip_byte_block) {
+@@ -12605,6 +12627,8 @@ static const AVOption mov_options[] = {
+         OFFSET(decryption_key_url), AV_OPT_TYPE_STRING, .flags = AV_OPT_FLAG_DECODING_PARAM },
+     { "decryption_pssh", "pssh boxes from the manifest for {pssh} of decryption_key_url (base64, comma separated)",
+         OFFSET(decryption_pssh), AV_OPT_TYPE_STRING, .flags = AV_OPT_FLAG_DECODING_PARAM },
++    { "decryption_kid", "KID (hex) of the samples whose KID is all zeros, from the manifest",
++        OFFSET(decryption_kid), AV_OPT_TYPE_STRING, .flags = AV_OPT_FLAG_DECODING_PARAM },
+     { "enable_drefs", "Enable external track support.", OFFSET(enable_drefs), AV_OPT_TYPE_BOOL,
+         {.i64 = 0}, 0, 1, FLAGS },
+     { "max_stts_delta", "treat offsets above this value as invalid", OFFSET(max_stts_delta), AV_OPT_TYPE_INT, {.i64 = UINT_MAX-48000*10 }, 0, UINT_MAX, .flags = AV_OPT_FLAG_DECODING_PARAM },

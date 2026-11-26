@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:03 +0100
+Subject: [PATCH] avformat/dashdec: http options per segment type
+
+Segments of their own are read once from the beginning: no range probe,
+keep-alive requests. A representation in one file or byte ranges of one
+file are seekable and reconnect after a broken connection. 0034 restricts
+these options to http(s) URLs.
+
+Default behaviour: changed http request options for DASH segments:
+segments in their own files are opened with seekable=0 and
+multiple_requests=1, single files and byte-range segments with
+seekable=1 and reconnect=1, subtitles with seekable=0. Explicit caller
+options in avio_opts are kept.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  83ee0c3a4e dashdec: set optimal http settings based on media type (skyjet18)
+  087727e85b avformat/dashdec: explicit http options for byte range segments (boingbasti)
+
+Upstream-Status: Pending
+---
+ libavformat/dashdec.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
+index 384ea82ef8..f0bd115dab 100644
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -1949,13 +1949,24 @@ static int open_input(DASHContext *c, struct representation *pls, struct fragmen
+         av_dict_set_int(&opts, "end_offset", seg->url_offset + seg->size, 0);
+     }
+ 
+-    if(seg->seekable && pls->type != AVMEDIA_TYPE_SUBTITLE)
++    if( pls->type == AVMEDIA_TYPE_SUBTITLE )
+     {
++        /* disable seeking for subtitles - subtitles are small and many servers doesn't support byterange for subtitles */
++        av_dict_set(&opts, "seekable", "0", 0);
++    }
++    else if(seg->seekable || seg->size >= 0)
++    {
++        /* single big segment or byte range segment (several segments share
++         * one file) - allow seeking and reconnect if needed, more robust when
++         * the connection breaks in the middle of a range request */
+         av_dict_set(&opts, "seekable", "1", 0);
++        av_dict_set(&opts, "reconnect", "1", 0);
+     }
+     else
+     {
++        /* many smaller segments - disable seeking and allow keep-alive connection */
+         av_dict_set(&opts, "seekable", "0", 0);
++        av_dict_set(&opts, "multiple_requests", "1", 0);
+     }
+ 
+     ff_make_absolute_url(url, c->max_url_size, c->base_url, seg->url);

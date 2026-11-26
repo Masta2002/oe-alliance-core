@@ -1,0 +1,513 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:52 +0100
+Subject: [PATCH] avformat/hls: keep stream identities across layout changes of
+ the segment demuxer
+
+FATE: fate-hls-selection (stream mapping cases).
+
+Default behaviour: unchanged as long as the segment demuxer keeps its
+streams (update_streams_from_subdemuxer() returns at once when ids,
+types, codecs and time bases are the ones it has seen). When a segment
+demuxer changes its streams (e.g. an ad with video on the audio PID
+after a discontinuity) the streams are matched by id and type instead of
+by index; seeks skip playlists that have no segments.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  392fdc60b5 avformat/hls: retain stream identities across discontinuity layout changes (skyjet18)
+  f56522446d avformat/hls: skip inactive playlists when seeking (skyjet18)
+
+Upstream-Status: Pending
+---
+ libavformat/hls.c                 | 191 ++++++++++++++++++++++++------
+ libavformat/tests/hls_selection.c | 170 ++++++++++++++++++++++++++
+ 2 files changed, 324 insertions(+), 37 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index a909c17532..5485fb1a4f 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -104,6 +104,14 @@ enum PlaylistType {
+  * it has an open AVIOContext too, and potentially an AVPacket
+  * containing the next packet from this stream.
+  */
++
++/* A main demuxer stream of a playlist and the id its subdemuxer stream had
++ * when it was created or last matched. */
++struct hls_stream {
++    AVStream *stream;
++    int id;
++};
++
+ struct playlist {
+     char url[MAX_URL_SIZE];
+     FFIOContext pb;
+@@ -125,6 +133,10 @@ struct playlist {
+      * indexed by the subdemuxer stream indexes */
+     AVStream **main_streams;
+     int n_main_streams;
++    /* every main demuxer stream ever created for this playlist, also those
++     * the subdemuxer does not deliver at the moment */
++    struct hls_stream *associated_streams;
++    int n_associated_streams;
+ 
+     int finished;
+     enum PlaylistType type;
+@@ -200,7 +212,7 @@ struct playlist {
+     int64_t ts_offset;
+     int64_t seek_timestamp;
+     int seek_flags;
+-    int seek_stream_index; /* into subdemuxer stream array */
++    int seek_stream_index; /* into main demuxer stream array */
+ 
+     /* Renditions associated with this playlist, if any.
+      * Alternative rendition playlists have a single rendition associated
+@@ -340,6 +352,7 @@ static void free_playlist_list(HLSContext *c)
+         free_segment_list(pls);
+         free_init_section_list(pls);
+         av_freep(&pls->main_streams);
++        av_freep(&pls->associated_streams);
+         av_freep(&pls->renditions);
+         av_freep(&pls->id3_buf);
+         av_dict_free(&pls->id3_initial);
+@@ -1908,12 +1921,12 @@ static int playlist_needed(struct playlist *pls)
+     int first_st;
+ 
+     /* If there is no context or streams yet, the playlist is needed */
+-    if ((!pls->ctx || !pls->n_main_streams) && !pls->is_subtitle)
++    if ((!pls->ctx || !pls->n_associated_streams) && !pls->is_subtitle)
+         return 1;
+ 
+     /* check if any of the streams in the playlist are needed */
+-    for (i = 0; i < pls->n_main_streams; i++) {
+-        if (pls->main_streams[i]->discard < AVDISCARD_ALL) {
++    for (i = 0; i < pls->n_associated_streams; i++) {
++        if (pls->associated_streams[i].stream->discard < AVDISCARD_ALL) {
+             stream_needed = 1;
+             break;
+         }
+@@ -1928,7 +1941,7 @@ static int playlist_needed(struct playlist *pls)
+      * discarded. Since all streams in the playlist are part of the same programs
+      * we can just check the programs of the first stream. */
+ 
+-    first_st = pls->main_streams[0]->index;
++    first_st = pls->associated_streams[0].stream->index;
+ 
+     for (i = 0; i < s->nb_programs; i++) {
+         AVProgram *program = s->programs[i];
+@@ -2630,40 +2643,136 @@ static int set_stream_info_from_input_stream(AVStream *st, struct playlist *pls,
+     return 0;
+ }
+ 
+-/* add new subdemuxer streams to our context, if any */
+-static int update_streams_from_subdemuxer(AVFormatContext *s, struct playlist *pls)
++static int compatible_stream_type(const AVStream *st, const AVStream *ist)
+ {
+-    int err;
++    return st->codecpar->codec_type == ist->codecpar->codec_type ||
++           st->codecpar->codec_id == AV_CODEC_ID_NONE;
++}
+ 
+-    while (pls->n_main_streams < pls->ctx->nb_streams) {
+-        int ist_idx = pls->n_main_streams;
+-        AVStream *st = avformat_new_stream(s, NULL);
+-        AVStream *ist = pls->ctx->streams[ist_idx];
++/* Add new subdemuxer streams to our context, if any, and keep the main
++ * demuxer streams of the others. The subdemuxer may change what it delivers
++ * at an index (after a discontinuity an MPEG-TS PID can carry another kind
++ * of stream, a stream can be missing for a while): a main demuxer stream
++ * stays the stream it was created for, found again by the id and the media
++ * type of the subdemuxer stream, so that the discard flags and the
++ * selection of the caller stay with it. */
++static int update_streams_from_subdemuxer(AVFormatContext *s, struct playlist *pls)
++{
++    AVStream **mapping;
++    uint8_t *used;
++    unsigned int i, j;
++    int err, unchanged = pls->n_main_streams == pls->ctx->nb_streams;
+ 
+-        if (!st)
+-            return AVERROR(ENOMEM);
++    if (unchanged) {
++        for (i = 0; i < pls->ctx->nb_streams; i++) {
++            AVStream *ist = pls->ctx->streams[i];
++            for (j = 0; j < pls->n_associated_streams; j++)
++                if (pls->associated_streams[j].stream == pls->main_streams[i])
++                    break;
++            if (j == pls->n_associated_streams ||
++                pls->associated_streams[j].id != ist->id ||
++                pls->main_streams[i]->codecpar->codec_type != ist->codecpar->codec_type ||
++                pls->main_streams[i]->codecpar->codec_id != ist->codecpar->codec_id ||
++                (!pls->is_id3_timestamped &&
++                 av_cmp_q(pls->main_streams[i]->time_base, ist->time_base))) {
++                unchanged = 0;
++                break;
++            }
++        }
++        if (unchanged)
++            return 0;
++    }
++    mapping = av_calloc(pls->ctx->nb_streams, sizeof(*mapping));
++    used = av_calloc(pls->n_associated_streams + 1, 1);
++    if (!mapping || !used) {
++        av_free(mapping);
++        av_free(used);
++        return AVERROR(ENOMEM);
++    }
+ 
+-        st->id = pls->index;
+-        dynarray_add(&pls->main_streams, &pls->n_main_streams, st);
++    /* Match explicit identities before considering any media-type fallback. */
++    for (i = 0; i < pls->ctx->nb_streams; i++) {
++        AVStream *ist = pls->ctx->streams[i];
++        int match = -1;
++        for (j = 0; j < pls->n_associated_streams; j++) {
++            struct hls_stream *entry = &pls->associated_streams[j];
++            if (used[j] || entry->id != ist->id || !compatible_stream_type(entry->stream, ist))
++                continue;
++            if (i < pls->n_main_streams && entry->stream == pls->main_streams[i]) {
++                match = j;
++                break;
++            }
++            match = match == -1 ? j : -2;
++        }
++        if (match >= 0) {
++            mapping[i] = pls->associated_streams[match].stream;
++            used[match] = 1;
++        }
++    }
+ 
+-        add_stream_to_programs(s, pls, st);
++    /* The only unmatched stream of a media type takes the only unused main
++     * stream of that type (its id changed); anything ambiguous is new. */
++    for (i = 0; i < pls->ctx->nb_streams; i++) {
++        AVStream *ist = pls->ctx->streams[i];
++        int match = -1, incoming = 0;
++        if (mapping[i])
++            continue;
++        for (j = 0; j < pls->ctx->nb_streams; j++)
++            incoming += !mapping[j] &&
++                        pls->ctx->streams[j]->codecpar->codec_type == ist->codecpar->codec_type;
++        for (j = 0; j < pls->n_associated_streams; j++)
++            if (!used[j] &&
++                pls->associated_streams[j].stream->codecpar->codec_type == ist->codecpar->codec_type)
++                match = match == -1 ? j : -2;
++        if (incoming == 1 && match >= 0) {
++            mapping[i] = pls->associated_streams[match].stream;
++            pls->associated_streams[match].id = ist->id;
++            used[match] = 1;
++        }
++    }
++
++    for (i = 0; i < pls->ctx->nb_streams; i++) {
++        AVStream *ist = pls->ctx->streams[i];
++        if (!mapping[i]) {
++            struct hls_stream entry;
++            mapping[i] = avformat_new_stream(s, NULL);
++            if (!mapping[i]) {
++                err = AVERROR(ENOMEM);
++                goto fail;
++            }
++            mapping[i]->id = pls->index;
++            entry = (struct hls_stream){.stream = mapping[i], .id = ist->id};
++            if (!av_dynarray2_add((void **)&pls->associated_streams, &pls->n_associated_streams,
++                                 sizeof(entry), (const uint8_t *)&entry)) {
++                err = AVERROR(ENOMEM);
++                goto fail;
++            }
++            add_stream_to_programs(s, pls, mapping[i]);
++
++            if (ist->codecpar->codec_id == AV_CODEC_ID_TIMED_ID3) {
++                if (pls->timed_id3_stream_index < 0)
++                    pls->timed_id3_stream_index = i;
++                else if (pls->timed_id3_stream_index != (int)i)
++                    av_log(s, AV_LOG_WARNING,
++                           "Playlist has multiple timed ID3 streams; "
++                           "only stream %d will be used for metadata propagation\n",
++                           pls->timed_id3_stream_index);
++            }
++        }
+ 
+-        err = set_stream_info_from_input_stream(st, pls, ist);
++        err = set_stream_info_from_input_stream(mapping[i], pls, ist);
+         if (err < 0)
+-            return err;
+-
+-        if (ist->codecpar->codec_id == AV_CODEC_ID_TIMED_ID3) {
+-            if (pls->timed_id3_stream_index < 0)
+-                pls->timed_id3_stream_index = ist_idx;
+-            else
+-                av_log(s, AV_LOG_WARNING,
+-                       "Playlist has multiple timed ID3 streams; "
+-                       "only stream %d will be used for metadata propagation\n",
+-                       pls->timed_id3_stream_index);
+-        }
++            goto fail;
+     }
+-
++    av_free(pls->main_streams);
++    pls->main_streams = mapping;
++    pls->n_main_streams = pls->ctx->nb_streams;
++    av_free(used);
+     return 0;
++fail:
++    av_free(mapping);
++    av_free(used);
++    return err;
+ }
+ 
+ static void update_noheader_flag(AVFormatContext *s)
+@@ -3424,8 +3533,13 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                 if (pls->seek_timestamp == AV_NOPTS_VALUE)
+                     break;
+ 
++                ret = update_streams_from_subdemuxer(s, pls);
++                if (ret < 0) {
++                    av_packet_unref(pls->pkt);
++                    return ret;
++                }
+                 if (pls->seek_stream_index < 0 ||
+-                    pls->seek_stream_index == pls->pkt->stream_index) {
++                    pls->seek_stream_index == pls->main_streams[pls->pkt->stream_index]->index) {
+ 
+                     if (pls->pkt->dts == AV_NOPTS_VALUE) {
+                         pls->seek_timestamp = AV_NOPTS_VALUE;
+@@ -3529,7 +3643,8 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+ 
+         /* There may be more situations where this would be useful, but this at least
+          * handles newly probed codecs properly (i.e. request_probe by mpegts). */
+-        if (ist->codecpar->codec_id != st->codecpar->codec_id) {
++        if (ist->codecpar->codec_id != st->codecpar->codec_id ||
++            ist->codecpar->codec_type != st->codecpar->codec_type) {
+             ret = set_stream_info_from_input_stream(st, pls, ist);
+             if (ret < 0) {
+                 return ret;
+@@ -3547,7 +3662,6 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+     HLSContext *c = s->priv_data;
+     struct playlist *seek_pls = NULL;
+     int i, j;
+-    int stream_subdemuxer_index;
+     int64_t first_timestamp, seek_timestamp, duration;
+     int64_t seq_no, seg_start_ts;
+ 
+@@ -3570,10 +3684,9 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+     /* find the playlist with the specified stream */
+     for (i = 0; i < c->n_playlists; i++) {
+         struct playlist *pls = c->playlists[i];
+-        for (j = 0; j < pls->n_main_streams; j++) {
+-            if (pls->main_streams[j] == s->streams[stream_index]) {
++        for (j = 0; j < pls->n_associated_streams; j++) {
++            if (pls->associated_streams[j].stream == s->streams[stream_index]) {
+                 seek_pls = pls;
+-                stream_subdemuxer_index = j;
+                 break;
+             }
+         }
+@@ -3592,7 +3705,7 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+ 
+     /* set segment now so we do not need to search again below */
+     seek_pls->cur_seq_no = seq_no;
+-    seek_pls->seek_stream_index = stream_subdemuxer_index;
++    seek_pls->seek_stream_index = stream_index;
+ 
+     /* Reset PTS wrap detection so backward seeks don't get misinterpreted
+      * as a forward PTS wrap. */
+@@ -3603,6 +3716,10 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
+         /* Reset reading */
+         struct playlist *pls = c->playlists[i];
+ 
++        /* nothing is read from these, and they have no current segment */
++        if (pls->excluded || pls->broken || !pls->n_segments)
++            continue;
++
+         reset_playlist(pls);
+ 
+         /* The discard in hls_read_packet compares this playlist's packet DTS
+diff --git a/libavformat/tests/hls_selection.c b/libavformat/tests/hls_selection.c
+index 51776347a6..82b53ba6ed 100644
+--- a/libavformat/tests/hls_selection.c
++++ b/libavformat/tests/hls_selection.c
+@@ -2,6 +2,174 @@
+ #include "libavutil/avassert.h"
+ #include "libavformat/hls.c"
+ 
++static AVStream *test_stream(AVFormatContext *s, int id, enum AVMediaType type,
++                            enum AVCodecID codec)
++{
++    AVStream *stream = avformat_new_stream(s, NULL);
++    av_assert0(stream);
++    stream->id = id;
++    stream->codecpar->codec_type = type;
++    stream->codecpar->codec_id = codec;
++    stream->time_base = (AVRational){1, 90000};
++    return stream;
++}
++
++static void test_stream_mapping(void)
++{
++    HLSContext c = {0};
++    AVFormatContext *s = avformat_alloc_context();
++    struct playlist pls = {.ctx = avformat_alloc_context(), .timed_id3_stream_index = -1};
++    AVStream *audio, *video, *data;
++    AVStream *first, *second;
++
++    av_assert0(s && pls.ctx);
++    first  = test_stream(pls.ctx, 100, AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_AAC);
++    second = test_stream(pls.ctx, 200, AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_MPEG2VIDEO);
++    s->priv_data = &c;
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    audio = pls.main_streams[0];
++    video = pls.main_streams[1];
++    /* Nothing changed: the streams and their number stay. */
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    av_assert0(pls.main_streams[0] == audio && pls.main_streams[1] == video &&
++               s->nb_streams == 2 && pls.n_associated_streams == 2);
++    video->discard = AVDISCARD_DEFAULT;
++    audio->discard = AVDISCARD_ALL;
++    /* A video-only ad occupies the old audio index and adds ID3 in the video slot. */
++    first->id = 200;
++    first->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
++    first->codecpar->codec_id = AV_CODEC_ID_MPEG2VIDEO;
++    second->id = 300;
++    second->codecpar->codec_type = AVMEDIA_TYPE_DATA;
++    second->codecpar->codec_id = AV_CODEC_ID_TIMED_ID3;
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    av_assert0(pls.main_streams[0] == video && video->discard == AVDISCARD_DEFAULT);
++    av_assert0(pls.main_streams[1] != audio && pls.main_streams[1] != video);
++    data = pls.main_streams[1];
++    av_assert0(data->codecpar->codec_type == AVMEDIA_TYPE_DATA);
++    av_assert0(audio->codecpar->codec_type == AVMEDIA_TYPE_AUDIO);
++    av_assert0(pls.timed_id3_stream_index == 1);
++    {
++        struct segment segment = {.duration = 10000000};
++        struct segment *segments[] = {&segment};
++        /* Playlists a seek has to leave alone: excluded by the preselection
++         * (never loaded), broken, without segments. They have no packet. */
++        struct playlist excluded = {.excluded = 1}, broken = {.broken = 1}, empty = {0};
++        struct playlist *playlists[] = {&excluded, &pls, &broken, &empty};
++        excluded.seek_timestamp = broken.seek_timestamp = empty.seek_timestamp = AV_NOPTS_VALUE;
++        excluded.segments = broken.segments = segments;
++        excluded.n_segments = broken.n_segments = 1;
++        c.ctx = s;
++        c.first_timestamp = 0;
++        c.n_playlists = 4;
++        c.playlists = playlists;
++        pls.parent = s;
++        pls.segments = segments;
++        pls.n_segments = 1;
++        pls.pkt = av_packet_alloc();
++        av_assert0(pls.pkt && av_new_program(s, 0));
++        av_program_add_stream_index(s, 0, audio->index);
++        audio->discard = AVDISCARD_DEFAULT;
++        video->discard = data->discard = AVDISCARD_ALL;
++        /* An absent selected track must neither stop the playlist nor block seeks. */
++        av_assert0(playlist_needed(&pls));
++        av_assert0(!hls_read_seek(s, audio->index, 0, AVSEEK_FLAG_ANY));
++        av_assert0(pls.seek_stream_index == audio->index);
++        av_assert0(pls.seek_timestamp == 0 &&
++                   excluded.seek_timestamp == AV_NOPTS_VALUE &&
++                   broken.seek_timestamp == AV_NOPTS_VALUE &&
++                   empty.seek_timestamp == AV_NOPTS_VALUE);
++        audio->discard = AVDISCARD_ALL;
++        av_assert0(!playlist_needed(&pls));
++        av_packet_free(&pls.pkt);
++        c.n_playlists = 0;
++    }
++    /* Returning to the original layout must recover the same selected slots. */
++    first->id = 100;
++    first->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
++    first->codecpar->codec_id = AV_CODEC_ID_AAC;
++    second->id = 200;
++    second->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
++    second->codecpar->codec_id = AV_CODEC_ID_MPEG2VIDEO;
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    av_assert0(pls.main_streams[0] == audio && pls.main_streams[1] == video);
++    /* Two audio identities must never collapse to the first audio stream. */
++    second->id = 101;
++    second->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
++    second->codecpar->codec_id = AV_CODEC_ID_AAC;
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    av_assert0(pls.main_streams[0] == audio && pls.main_streams[1] != audio);
++    {
++        AVStream *other_audio = pls.main_streams[1];
++        first->id = 101;
++        second->id = 100;
++        av_assert0(!update_streams_from_subdemuxer(s, &pls));
++        av_assert0(pls.main_streams[0] == other_audio && pls.main_streams[1] == audio);
++        first->id = 102; /* Exactly one unmatched incoming and stored audio. */
++        av_assert0(!update_streams_from_subdemuxer(s, &pls));
++        av_assert0(pls.main_streams[0] == other_audio && pls.main_streams[1] == audio);
++    }
++    av_free(pls.main_streams);
++    av_free(pls.associated_streams);
++    avformat_free_context(pls.ctx);
++    s->priv_data = NULL;
++    avformat_free_context(s);
++}
++
++static void test_stream_mapping_edges(void)
++{
++    HLSContext c = {0};
++    AVFormatContext *s = avformat_alloc_context();
++    struct playlist pls = {.ctx = avformat_alloc_context(), .timed_id3_stream_index = -1};
++    AVStream *first, *second;
++    AVStream *a, *b, *late;
++
++    av_assert0(s && pls.ctx);
++    first  = test_stream(pls.ctx, 0, AVMEDIA_TYPE_UNKNOWN, AV_CODEC_ID_NONE);
++    second = test_stream(pls.ctx, 0, AVMEDIA_TYPE_UNKNOWN, AV_CODEC_ID_NONE);
++    s->priv_data = &c;
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    a = pls.main_streams[0];
++    b = pls.main_streams[1];
++    av_assert0(a != b);
++    /* No usable IDs: retain positional identities as codecs become known. */
++    first->codecpar->codec_type = second->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
++    first->codecpar->codec_id = second->codecpar->codec_id = AV_CODEC_ID_AAC;
++    a->discard = AVDISCARD_ALL;
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    av_assert0(pls.main_streams[0] == a && pls.main_streams[1] == b);
++    av_assert0(a->codecpar->codec_id == AV_CODEC_ID_AAC && a->discard == AVDISCARD_ALL);
++    first->codecpar->codec_id = AV_CODEC_ID_MP3;
++    first->time_base = (AVRational){1, 48000};
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    av_assert0(pls.main_streams[0] == a && a->codecpar->codec_id == AV_CODEC_ID_MP3);
++    av_assert0(a->time_base.den == 48000 && a->discard == AVDISCARD_ALL);
++    /* A stream the subdemuxer finds later is appended, the others stay. */
++    test_stream(pls.ctx, 7, AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_MPEG2VIDEO);
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    late = pls.main_streams[2];
++    av_assert0(pls.main_streams[0] == a && pls.main_streams[1] == b &&
++               late != a && late != b && late->index == 2 && s->nb_streams == 3);
++    /* Two changed PIDs are ambiguous: allocate two distinct new identities. */
++    first->id = 10;
++    second->id = 20;
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    av_assert0(pls.main_streams[0] != a && pls.main_streams[0] != b);
++    av_assert0(pls.main_streams[1] != a && pls.main_streams[1] != b);
++    av_assert0(pls.main_streams[0] != pls.main_streams[1]);
++    av_assert0(pls.main_streams[2] == late);
++    /* Returning duplicate IDs are still ambiguous: do not guess an old selection. */
++    first->id = second->id = 0;
++    av_assert0(!update_streams_from_subdemuxer(s, &pls));
++    av_assert0(pls.main_streams[0] != pls.main_streams[1]);
++    av_assert0(pls.main_streams[0] != a && pls.main_streams[1] != b);
++    av_free(pls.main_streams);
++    av_free(pls.associated_streams);
++    avformat_free_context(pls.ctx);
++    s->priv_data = NULL;
++    avformat_free_context(s);
++}
++
+ static void test_preselection(void)
+ {
+     struct playlist low = {0}, high = {0}, audio[140];
+@@ -112,6 +280,8 @@ static void test_event_start(void)
+ 
+ int main(void)
+ {
++    test_stream_mapping();
++    test_stream_mapping_edges();
+     test_preselection();
+     test_sequence_reset();
+     test_event_start();

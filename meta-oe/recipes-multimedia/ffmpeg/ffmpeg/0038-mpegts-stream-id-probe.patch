@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:51 +0100
+Subject: [PATCH] avformat/mpegts: export the stream id side data again
+
+Restores what FFmpeg does: the PES stream_id survives a TS -> TS remux
+(mpegtsenc uses it for data streams), ffprobe shows it, the FATE
+references that list "MPEGTS Stream ID" match again.
+
+Test fate-mpegts-probe: an E-AC-3 stream in MPEG-TS with stream type 0x87
+and no registration descriptor is known as E-AC-3 right after
+avformat_open_input() (STREAM_TYPE_ATSC_AUDIO_EAC3 is upstream).
+
+The references of fate-hls-discontinuity, -seek and -notag-live
+(0032, generated while 0002 still hid the side data) list the
+"MPEGTS Stream ID" side data of the packets again.
+
+Default behaviour: back to FFmpeg 9.0.2: packets of the MPEG-TS demuxer
+carry AV_PKT_DATA_MPEGTS_STREAM_ID side data again (0002-fix-mpegts
+commented it out in 2017 for FFmpeg 3.x, where side data was merged into
+the payload; that merge is gone since FFmpeg 4.0). The payload is
+unchanged; exteplayer3 reads pkt->data/size only.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  fdcfcd8ab4 avformat/mpegts: recognize ATSC E-AC-3 without bitstream probing (skyjet18)
+  76480da69e avformat/mpegts: export the stream id side data again (Masta2002)
+
+Upstream-Status: Pending
+---
+ libavformat/Makefile                        |   1 +
+ libavformat/mpegts.c                        |   2 -
+ libavformat/tests/mpegts_probe.c            | 116 ++++++++++++++++++++
+ tests/fate/libavformat.mak                  |   5 +
+ tests/ref/fate/hls-discontinuity            |  20 ++--
+ tests/ref/fate/hls-discontinuity-notag-live |  30 ++---
+ tests/ref/fate/hls-discontinuity-seek       |   8 +-
+ 7 files changed, 151 insertions(+), 31 deletions(-)
+ create mode 100644 libavformat/tests/mpegts_probe.c
+
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+index b3c7690484..1cba8b3f44 100644
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -791,6 +791,7 @@ TESTPROGS-$(CONFIG_FIFO_MUXER)           += $(FIFO-MUXER-TESTPROGS-yes)
+ TESTPROGS-$(CONFIG_FFRTMPCRYPT_PROTOCOL) += rtmpdh
+ TESTPROGS-$(CONFIG_MOV_MUXER)            += movenc
+ TESTPROGS-$(CONFIG_MPEGTS_MUXER)         += mpegtsenc
++TESTPROGS-$(CONFIG_MPEGTS_DEMUXER)       += mpegts_probe
+ TESTPROGS-$(CONFIG_HLS_DEMUXER)          += hls_selection
+ TESTPROGS-$(CONFIG_DASH_DEMUXER)         += dash_live
+ TESTPROGS-$(CONFIG_NETWORK)              += noproxy
+diff --git a/libavformat/mpegts.c b/libavformat/mpegts.c
+index c3cc5084e6..cde8f46c5b 100644
+--- a/libavformat/mpegts.c
++++ b/libavformat/mpegts.c
+@@ -1116,12 +1116,10 @@ static int new_pes_packet(PESContext *pes, AVPacket *pkt)
+     pes->buffer = NULL;
+     reset_pes_packet_state(pes);
+ 
+-    /*
+     sd = av_packet_new_side_data(pkt, AV_PKT_DATA_MPEGTS_STREAM_ID, 1);
+     if (!sd)
+         return AVERROR(ENOMEM);
+     *sd = pes->stream_id;
+-    */
+ 
+     if (pes->st->codecpar->codec_id == AV_CODEC_ID_TIMED_ID3) {
+         int ret = timed_id3_update_metadata(pes->st, pkt);
+diff --git a/libavformat/tests/mpegts_probe.c b/libavformat/tests/mpegts_probe.c
+new file mode 100644
+index 0000000000..8cac5bc961
+--- /dev/null
++++ b/libavformat/tests/mpegts_probe.c
+@@ -0,0 +1,116 @@
++/* This file is part of FFmpeg, licensed under the GNU LGPL version 2.1 or later. */
++#include <string.h>
++
++#include "libavutil/avassert.h"
++#include "libavutil/bswap.h"
++#include "libavutil/crc.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/mem.h"
++#include "libavformat/avformat.h"
++
++typedef struct Reader {
++    uint8_t *data;
++    int size, pos;
++} Reader;
++
++static int read_packet(void *opaque, uint8_t *buf, int size)
++{
++    Reader *r = opaque;
++    size = FFMIN(size, r->size - r->pos);
++    if (!size)
++        return AVERROR_EOF;
++    memcpy(buf, r->data + r->pos, size);
++    r->pos += size;
++    return size;
++}
++
++/* The muxer announces E-AC-3 twice: by the stream type and by a registration
++ * descriptor "EAC3". Broadcasts and many packagers send the stream type
++ * alone: overwrite the format identifier of every PMT so that only the
++ * stream type is left, and return that type. */
++static int strip_registration(uint8_t *data, int size)
++{
++    static const uint8_t reg[] = { 0x05, 0x04, 'E', 'A', 'C', '3' };
++    int stream_type = -1, patched = 0;
++
++    for (int off = 0; off + 188 <= size; off += 188) {
++        uint8_t *p = data + off, *section, *d = NULL;
++        int len;
++
++        /* payload unit start, no adaptation field, pointer field 0, PMT */
++        if (p[0] != 0x47 || !(p[1] & 0x40) || (p[3] & 0x30) != 0x10 ||
++            p[4] != 0 || p[5] != 0x02)
++            continue;
++        section = p + 5;
++        len = 3 + (AV_RB16(section + 1) & 0xfff);
++        av_assert0(len <= 183 && len > 16);
++        for (int i = 12; i + (int)sizeof(reg) <= len - 4; i++)
++            if (!memcmp(section + i, reg, sizeof(reg))) {
++                d = section + i;
++                break;
++            }
++        av_assert0(d);
++        /* the only elementary stream entry follows the program info */
++        stream_type = section[12 + (AV_RB16(section + 10) & 0xfff)];
++        memcpy(d + 2, "none", 4);
++        AV_WB32(section + len - 4,
++                av_bswap32(av_crc(av_crc_get_table(AV_CRC_32_IEEE), -1,
++                                  section, len - 4)));
++        patched++;
++    }
++    av_assert0(patched);
++    return stream_type;
++}
++
++int main(void)
++{
++    AVFormatContext *out = NULL, *in = avformat_alloc_context();
++    AVIOContext *io;
++    AVStream *st;
++    AVPacket *pkt = av_packet_alloc();
++    Reader reader = {0};
++    int i, found = 0;
++
++    av_assert0(in && pkt);
++    av_assert0(avformat_alloc_output_context2(&out, NULL, "mpegts", NULL) >= 0);
++    st = avformat_new_stream(out, NULL);
++    av_assert0(st);
++    st->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
++    st->codecpar->codec_id = AV_CODEC_ID_EAC3;
++    st->codecpar->sample_rate = 48000;
++    av_channel_layout_default(&st->codecpar->ch_layout, 2);
++    av_assert0(avio_open_dyn_buf(&out->pb) >= 0);
++    av_assert0(avformat_write_header(out, NULL) >= 0);
++    av_assert0(av_new_packet(pkt, 256) >= 0);
++    memset(pkt->data, 0, pkt->size);
++    pkt->data[0] = 0x0b;
++    pkt->data[1] = 0x77;
++    pkt->data[3] = 127;
++    pkt->data[4] = 0x34;
++    pkt->data[5] = 0x80;
++    for (i = 0; i < 10; i++) {
++        pkt->pts = pkt->dts = i * 2880;
++        pkt->duration = 2880;
++        av_assert0(av_write_frame(out, pkt) >= 0);
++    }
++    av_assert0(av_write_trailer(out) >= 0);
++    reader.size = avio_close_dyn_buf(out->pb, &reader.data);
++    out->pb = NULL;
++    avformat_free_context(out);
++    /* ATSC E-AC-3 */
++    av_assert0(strip_registration(reader.data, reader.size) == 0x87);
++    io = avio_alloc_context(av_malloc(4096), 4096, 0, &reader, read_packet, NULL, NULL);
++    av_assert0(io);
++    in->pb = io;
++    /* no avformat_find_stream_info(): the codec is known from the PMT */
++    av_assert0(avformat_open_input(&in, NULL, av_find_input_format("mpegts"), NULL) >= 0);
++    for (i = 0; i < in->nb_streams; i++)
++        found |= in->streams[i]->codecpar->codec_id == AV_CODEC_ID_EAC3;
++    av_assert0(found);
++    avformat_close_input(&in);
++    av_freep(&io->buffer);
++    avio_context_free(&io);
++    av_packet_free(&pkt);
++    av_free(reader.data);
++    return 0;
++}
+diff --git a/tests/fate/libavformat.mak b/tests/fate/libavformat.mak
+index 0a7483be8f..b205df004d 100644
+--- a/tests/fate/libavformat.mak
++++ b/tests/fate/libavformat.mak
+@@ -37,6 +37,11 @@ fate-mpegtsenc: libavformat/tests/mpegtsenc$(EXESUF)
+ fate-mpegtsenc: CMD = run libavformat/tests/mpegtsenc$(EXESUF)
+ fate-mpegtsenc: CMP = null
+ 
++FATE_LIBAVFORMAT-$(call ALLYES, MPEGTS_MUXER MPEGTS_DEMUXER) += fate-mpegts-probe
++fate-mpegts-probe: libavformat/tests/mpegts_probe$(EXESUF)
++fate-mpegts-probe: CMD = run libavformat/tests/mpegts_probe$(EXESUF)
++fate-mpegts-probe: CMP = null
++
+ FATE_LIBAVFORMAT-$(CONFIG_HLS_DEMUXER) += fate-hls-selection
+ fate-hls-selection: libavformat/tests/hls_selection$(EXESUF)
+ fate-hls-selection: CMD = run libavformat/tests/hls_selection$(EXESUF)
+diff --git a/tests/ref/fate/hls-discontinuity b/tests/ref/fate/hls-discontinuity
+index da9010c2a6..71d2bf3c40 100644
+--- a/tests/ref/fate/hls-discontinuity
++++ b/tests/ref/fate/hls-discontinuity
+@@ -4,13 +4,13 @@
+ #codec_id 0: mpeg2video
+ #dimensions 0: 64x64
+ #sar 0: 1/1
+-0,     -18000,          0,    18000,     2748, 0x10c1f3a0
+-0,          0,      18000,    18000,     2771, 0x421bee31
+-0,      18000,      36000,    18000,     2950, 0xab2b1b04
+-0,      36000,      54000,    18000,     2924, 0xe5f31831
+-0,      54000,      72000,    18000,     2896, 0xc8f114a0
+-0,      72000,      90000,    18000,     2748, 0x10c1f3a0
+-0,      90000,     108000,    18000,     2771, 0x421bee31
+-0,     108000,     126000,    18000,     2950, 0xab2b1b04
+-0,     126000,     144000,    18000,     2924, 0xe5f31831
+-0,     144000,     162000,    18000,     2896, 0xc8f114a0
++0,     -18000,          0,    18000,     2748, 0x10c1f3a0, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,          0,      18000,    18000,     2771, 0x421bee31, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      18000,      36000,    18000,     2950, 0xab2b1b04, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      36000,      54000,    18000,     2924, 0xe5f31831, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      54000,      72000,    18000,     2896, 0xc8f114a0, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      72000,      90000,    18000,     2748, 0x10c1f3a0, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      90000,     108000,    18000,     2771, 0x421bee31, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     108000,     126000,    18000,     2950, 0xab2b1b04, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     126000,     144000,    18000,     2924, 0xe5f31831, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     144000,     162000,    18000,     2896, 0xc8f114a0, S=1, MPEGTS Stream ID,        1, 0x00e000e0
+diff --git a/tests/ref/fate/hls-discontinuity-notag-live b/tests/ref/fate/hls-discontinuity-notag-live
+index c210f65634..1d4b7b7b69 100644
+--- a/tests/ref/fate/hls-discontinuity-notag-live
++++ b/tests/ref/fate/hls-discontinuity-notag-live
+@@ -4,18 +4,18 @@
+ #codec_id 0: mpeg2video
+ #dimensions 0: 64x64
+ #sar 0: 1/1
+-0,     -18000,          0,    18000,     2748, 0x10c1f3a0
+-0,          0,      18000,    18000,     2771, 0x421bee31
+-0,      18000,      36000,    18000,     2950, 0xab2b1b04
+-0,      36000,      54000,    18000,     2924, 0xe5f31831
+-0,      54000,      72000,    18000,     2896, 0xc8f114a0
+-0,      72000,      90000,    18000,     3144, 0xde588261
+-0,      90000,     108000,    18000,     3049, 0xf5b653ab
+-0,     108000,     126000,    18000,     2947, 0xe8f83bd8
+-0,     126000,     144000,    18000,     3029, 0x65433fe6
+-0,     144000,     162000,    18000,     2923, 0x7885ffc4
+-0,     162000,     180000,    18000,     3036, 0x95c22af7
+-0,     180000,     198000,    18000,     3030, 0x319d515d
+-0,     198000,     216000,    18000,     2818, 0x9e4111de
+-0,     216000,     234000,    18000,     2825, 0x751e1acd
+-0,     234000,     252000,    18000,     2931, 0xacfa2f27
++0,     -18000,          0,    18000,     2748, 0x10c1f3a0, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,          0,      18000,    18000,     2771, 0x421bee31, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      18000,      36000,    18000,     2950, 0xab2b1b04, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      36000,      54000,    18000,     2924, 0xe5f31831, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      54000,      72000,    18000,     2896, 0xc8f114a0, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      72000,      90000,    18000,     3144, 0xde588261, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      90000,     108000,    18000,     3049, 0xf5b653ab, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     108000,     126000,    18000,     2947, 0xe8f83bd8, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     126000,     144000,    18000,     3029, 0x65433fe6, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     144000,     162000,    18000,     2923, 0x7885ffc4, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     162000,     180000,    18000,     3036, 0x95c22af7, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     180000,     198000,    18000,     3030, 0x319d515d, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     198000,     216000,    18000,     2818, 0x9e4111de, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     216000,     234000,    18000,     2825, 0x751e1acd, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     234000,     252000,    18000,     2931, 0xacfa2f27, S=1, MPEGTS Stream ID,        1, 0x00e000e0
+diff --git a/tests/ref/fate/hls-discontinuity-seek b/tests/ref/fate/hls-discontinuity-seek
+index 99612a4e82..b2f39b209c 100644
+--- a/tests/ref/fate/hls-discontinuity-seek
++++ b/tests/ref/fate/hls-discontinuity-seek
+@@ -4,7 +4,7 @@
+ #codec_id 0: mpeg2video
+ #dimensions 0: 64x64
+ #sar 0: 1/1
+-0,     -36000,     -18000,    18000,     2748, 0x10c1f3a0
+-0,     -18000,          0,    18000,     2771, 0x421bee31
+-0,          0,      18000,    18000,     2950, 0xab2b1b04
+-0,      18000,      36000,    18000,     2924, 0xe5f31831
++0,     -36000,     -18000,    18000,     2748, 0x10c1f3a0, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,     -18000,          0,    18000,     2771, 0x421bee31, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,          0,      18000,    18000,     2950, 0xab2b1b04, S=1, MPEGTS Stream ID,        1, 0x00e000e0
++0,      18000,      36000,    18000,     2924, 0xe5f31831, S=1, MPEGTS Stream ID,        1, 0x00e000e0

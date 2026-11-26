@@ -1,3 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:03:23 +0100
+Subject: [PATCH] avformat/hls: key_uri_old/key_uri_new replace a part of the
+ AES key URI
+
+OE-A patch 0004 in the state of skyjet18/FFmpeg release/9.0-patched: the
+options key_uri_old and key_uri_new replace a part of the URI of an
+AES-128/SAMPLE-AES key before it is requested.
+
+Compared with the previous 0004: the replaced URL is freed on every path
+(the old version leaked it when the key could not be opened or read) and
+an allocation failure of av_strireplace() returns ENOMEM instead of
+passing NULL to open_url(). Code style follows FFmpeg (no tabs, no
+backslash continuations).
+
+Default behaviour: unchanged. Both options default to an empty string,
+then the key URI is used as it is.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  5a7084841e options to replace parts of key uri in HLS (skyjet18)
+
+Upstream-Status: Inappropriate [enigma2 specific]
+---
+ libavformat/hls.c | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 0e1a1ba49c..731c705080 100644
 --- a/libavformat/hls.c
 +++ b/libavformat/hls.c
 @@ -240,6 +240,8 @@ typedef struct HLSContext {
@@ -9,34 +38,30 @@
      int http_persistent;
      int http_multiple;
      int http_seekable;
-@@ -1422,8 +1424,16 @@ static void intercept_id3(struct playlist *pls, uint8_t *buf,
+@@ -1422,8 +1424,21 @@ static void intercept_id3(struct playlist *pls, uint8_t *buf,
  static int read_key(HLSContext *c, struct playlist *pls, struct segment *seg)
  {
      AVIOContext *pb = NULL;
 +    char *key_url = NULL;
++    int ret;
++
++    if (c->key_uri_replace_old && c->key_uri_replace_new &&
++        c->key_uri_replace_old[0]) {
++        key_url = av_strireplace(seg->key, c->key_uri_replace_old, c->key_uri_replace_new);
++        if (!key_url)
++            return AVERROR(ENOMEM);
++    } else {
++        key_url = seg->key;
++    }
  
 -    int ret = open_url(pls->parent, &pb, seg->key, &c->avio_opts, NULL, NULL);
-+    if (NULL != c->key_uri_replace_old && \
-+		NULL != c-> key_uri_replace_new && \
-+		'\0' != c->key_uri_replace_old[0]) {
-+		key_url = av_strireplace(seg->key, c->key_uri_replace_old, c->key_uri_replace_new);
-+    } else {
-+		key_url = seg->key;
-+    }
-+    int ret = open_url(pls->parent, &pb, key_url, &c->avio_opts, NULL, NULL);
++    ret = open_url(pls->parent, &pb, key_url, &c->avio_opts, NULL, NULL);
++    if (key_url != seg->key)
++        av_free(key_url);
      if (ret < 0) {
          av_log(pls->parent, AV_LOG_ERROR, "Unable to open key file %s, %s\n",
                 seg->key, av_err2str(ret));
-@@ -1446,6 +1456,8 @@ static int read_key(HLSContext *c, struct playlist *pls, struct segment *seg)
-     }
- 
-     av_strlcpy(pls->key_url, seg->key, sizeof(pls->key_url));
-+    if (key_url != seg->key)
-+    		av_free(key_url);
- 
-     return 0;
- }
-@@ -3053,6 +3065,8 @@ static const AVOption hls_options[] = {
+@@ -3053,6 +3068,8 @@ static const AVOption hls_options[] = {
          OFFSET(extension_picky), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, FLAGS},
      {"max_reload", "Maximum number of times a insufficient list is attempted to be reloaded",
          OFFSET(max_reload), AV_OPT_TYPE_INT, {.i64 = 100}, 0, INT_MAX, FLAGS},

@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:30 +0100
+Subject: [PATCH] avformat/hls: no range requests for playlists and subtitle
+ segments
+
+Plus a simplified close condition of a stale subtitle input (9.0.2
+already closes it when the subtitle context is gone).
+
+Default behaviour: changed HTTP requests: playlists and subtitle
+segments are opened with seekable=0 (no Range header), some servers
+answer range requests with 416. A segment that is not a subtitle is
+requested as before.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  549170319b fixed segfault in hls subtitle handling (skyjet18)
+  f5f03467cf avformat/hls: don't use byterange when loading subtitles or playlist (skyjet18)
+
+Upstream-Status: Pending
+---
+ libavformat/hls.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 972bace94b..feaeb803e4 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -859,6 +859,9 @@ static int parse_playlist(HLSContext *c, const char *url,
+         if (c->http_persistent)
+             av_dict_set(&opts, "multiple_requests", "1", 0);
+ 
++        // don't use byterange when loading playlist - some servers don't like that and return HTTP 416
++        av_dict_set(&opts, "seekable", "0", 0);
++
+         ret = open_url(c->ctx, &in, url, &opts, NULL, NULL);
+         av_dict_free(&opts);
+         if (ret < 0)
+@@ -1517,6 +1520,11 @@ static int open_input(HLSContext *c, struct playlist *pls, struct segment *seg,
+         av_dict_set_int(&opts, "end_offset", *end, 0);
+     }
+ 
++    if (pls->is_subtitle) {
++        // don't try to load subtitles using byterange - some servers will respond with HTTP 416
++        av_dict_set(&opts, "seekable", "0", 0);
++    }
++
+     av_log(pls->parent, AV_LOG_VERBOSE, "HLS request for url '%s', offset %"PRId64", playlist %d\n",
+            seg->url, seg->url_offset, pls->index);
+ 
+@@ -1977,7 +1985,7 @@ restart:
+     if (v->input && !v->ctx)
+         ff_format_io_close(v->parent, &v->input);
+ 
+-    if (!v->input && !v->ctx) {
++    if (!v->ctx) {
+         ret = init_subtitle_context(v);
+         if (ret < 0)
+             return ret;

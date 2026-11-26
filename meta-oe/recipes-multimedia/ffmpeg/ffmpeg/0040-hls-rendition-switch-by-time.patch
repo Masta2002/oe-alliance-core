@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:52 +0100
+Subject: [PATCH] avformat/hls: place a live rendition switched in by time if
+ renditions are numbered independently
+
+Some packagers number every rendition on its own; the media sequence
+number of the playlists being read is then another position in the new
+rendition. With the timeline anchor of 0032 the segment of the playing
+position is computed instead. FATE: fate-hls-selection.
+
+Default behaviour: unchanged for callers that do not change
+AVStream.discard during playback, and for streams whose renditions share
+their numbering (within one segment the number is taken as before).
+reset_playlist() (seek, switch-in) also clears the error flag of the
+playlist's I/O context, so an error of the old position is not returned
+at the new one.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  3ed06fb20e avformat/hls: place a live rendition that is switched in by time if the renditions are numbered independently (Masta2002)
+
+Upstream-Status: Pending
+---
+ libavformat/hls.c                 | 38 ++++++++++++++++++++++
+ libavformat/tests/hls_selection.c | 54 +++++++++++++++++++++++++++++++
+ 2 files changed, 92 insertions(+)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 5485fb1a4f..8d5f5317af 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -2505,6 +2505,24 @@ static int shares_numbering(HLSContext *c, struct playlist *pls)
+     return !compared;
+ }
+ 
++/* The segment of pls that timestamp falls into, counted from the timeline
++ * anchor of the playlist (which must be set), or -1 if the timestamp is not
++ * in the window: the anchor and the timestamp do not belong together then
++ * (a playing position outside the live window, timestamps that wrapped). */
++static int64_t seq_no_by_anchor(HLSContext *c, struct playlist *pls, int64_t timestamp)
++{
++    int64_t pos = segment_start_time(c, pls, pls->start_seq_no);
++
++    if (timestamp < pos)
++        return -1;
++    for (int i = 0; i < pls->n_segments; i++) {
++        pos = av_sat_add64(pos, pls->segments[i]->duration);
++        if (timestamp < pos)
++            return pls->start_seq_no + i;
++    }
++    return -1;
++}
++
+ static int64_t select_cur_seq_no(HLSContext *c, struct playlist *pls)
+ {
+     int64_t seq_no;
+@@ -2538,6 +2556,24 @@ static int64_t select_cur_seq_no(HLSContext *c, struct playlist *pls)
+                 find_timestamp_in_playlist(c, pls, c->cur_timestamp, &seq_no, NULL);
+                 return seq_no;
+             }
++            /* Without discontinuities the media sequence number of the
++             * playlists being read is taken as before. Only if this
++             * playlist has a timeline anchor (it was read not longer ago
++             * than its window is long, the anchor has followed the
++             * reloads) and that anchor puts the playing position into the
++             * window, more than one segment away from that number or with
++             * the number not in the window at all, the renditions are
++             * numbered independently: the segment is taken by time then.
++             * Without an anchor, or with a playing position that is not
++             * in the window by it, the rules below stay. */
++            if (!pls->has_discontinuity && pls->n_segments > 0 &&
++                c->cur_timestamp != AV_NOPTS_VALUE &&
++                pls->timeline_time != AV_NOPTS_VALUE) {
++                int64_t by_time = seq_no_by_anchor(c, pls, c->cur_timestamp);
++                if (by_time >= 0 &&
++                    (!in_window || FFABS(by_time - c->cur_seq_no) > 1))
++                    return by_time;
++            }
+             if (in_window)
+                 /* While spec 3.4.3 says that we cannot assume anything about the
+                  * content at the same sequence number on different playlists,
+@@ -3234,6 +3270,8 @@ static void reset_playlist(struct playlist *pls)
+     pls->input_next_requested = 0;
+     av_packet_unref(pls->pkt);
+     pb->eof_reached = 0;
++    /* an error of the old position is not the one of the new position */
++    pb->error = 0;
+     /* Clear any buffered data */
+     pb->buf_end = pb->buf_ptr = pb->buffer;
+     /* Reset the pos, to let the mpegts/mov demuxer know we've seeked. */
+diff --git a/libavformat/tests/hls_selection.c b/libavformat/tests/hls_selection.c
+index 82b53ba6ed..a3f4ffcddc 100644
+--- a/libavformat/tests/hls_selection.c
++++ b/libavformat/tests/hls_selection.c
+@@ -278,8 +278,62 @@ static void test_event_start(void)
+     av_assert0(select_cur_seq_no(&c, &pls) == 31);
+ }
+ 
++/* A live rendition without discontinuities that is switched in again: by
++ * the media sequence number of the playlists being read, as before, unless
++ * its timeline anchor says that this number is another position. */
++static void test_live_switch_in(void)
++{
++    struct segment seg = {.duration = 2000000};
++    struct segment *segments[] = {&seg, &seg, &seg, &seg, &seg};
++    struct playlist pls = {.start_seq_no = 110, .n_segments = 5, .segments = segments,
++                           .timeline_seq_no = 110, .timeline_time = 20000000};
++    HLSContext c = {.live_start_index = -3, .first_timestamp = 1000000};
++
++    /* the playlists being read count from another number: by time */
++    pls.last_load_time = av_gettime_relative();
++    c.cur_seq_no = 12;
++    c.cur_timestamp = 27500000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 113);
++    c.cur_timestamp = 20000000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 110);
++    c.cur_timestamp = 29999999;
++    av_assert0(select_cur_seq_no(&c, &pls) == 114);
++    /* a playing position that is not in the window by the anchor: the
++     * anchor is not used, live_start_index as before */
++    c.cur_timestamp = 19000000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 112);
++    c.cur_timestamp = 30000000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 112);
++    /* an anchor that is not on the first segment of the window */
++    pls.timeline_seq_no = 112;
++    pls.timeline_time   = 24000000;
++    c.cur_timestamp = 27500000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 113);
++    c.cur_timestamp = 21000000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 110);
++    /* the same numbering: the number is taken, also one segment off */
++    c.cur_seq_no = 112;
++    c.cur_timestamp = 25000000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 112);
++    c.cur_timestamp = 26100000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 112);
++    c.cur_timestamp = 23900000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 112);
++    /* a number that is in the window by chance, but two segments away */
++    c.cur_seq_no = 110;
++    c.cur_timestamp = 27500000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 113);
++    /* no anchor (the window has passed since the playlist was read): the
++     * number if it is in the window, else live_start_index, as before */
++    pls.timeline_time = AV_NOPTS_VALUE;
++    av_assert0(select_cur_seq_no(&c, &pls) == 110);
++    c.cur_seq_no = 12;
++    av_assert0(select_cur_seq_no(&c, &pls) == 112);
++}
++
+ int main(void)
+ {
++    test_live_switch_in();
+     test_stream_mapping();
+     test_stream_mapping_edges();
+     test_preselection();

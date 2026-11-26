@@ -1,0 +1,2577 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:08:37 +0100
+Subject: [PATCH] tests: HLS and DASH loopback HTTP tests
+
+tests/dash_http.py, tests/hls_http.py (with libavformat/tests/dash_http.c,
+hls_http.c), tests/hls_subtitle.py (libavformat/tests/hls_subtitle.c from
+0048) and tests/mpegts_stream_id.py, run by hand:
+    make libavformat/tests/dash_http libavformat/tests/hls_http
+    python3 tests/dash_http.py --ffmpeg ./ffmpeg --driver libavformat/tests/dash_http
+    python3 tests/hls_http.py  --ffmpeg ./ffmpeg --driver libavformat/tests/hls_http
+This patch also carries the test parts of the commits of the other
+patches (the .py files were left out of those).
+
+Default behaviour: none: test programs and Python scripts only
+(libavformat/tests/*.c are built only with make <testprog>, not by a
+normal build or install).
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  4a8d020547 test: exercise DASH recovery and adaptive discontinuities over loopback HTTP (skyjet18)
+  970da148ae tests/hls_http.py: run single checks (Masta2002)
+and the tests/*.py parts of:
+  6112025949 avformat/aviobuf: copy ca_file, cert_file and key_file to nested requests (Masta2002)
+  6323d88086 avformat/http: low_speed_limit and low_speed_time end a read from a server that trickles (Masta2002)
+  0ecaf2caf0 avformat/dashdec: url_add_query and inherit_manifest_query for tokens on segment urls (Masta2002)
+  80d1ade3ad avformat/hls: fMP4 segments in CENC (SAMPLE-AES-CTR) with the key in seg_format_options (Masta2002)
+  c451bd8599 avformat/hls: a key that cannot be loaded is not requested for every segment (Masta2002)
+  4ab44292c9 avformat/hls: skip an image in front of the MPEG-TS data of a segment (Masta2002)
+  544044f9b7 tests/dash_http.py: CENC key requests for DASH, HLS and MP4 (Masta2002)
+  e63e76e589 avformat/mov: retry a failed CENC key request instead of keeping "no key" (Masta2002)
+  760626db1b avformat/hls: pssh and KEYID of CENC key tags for the key requests (Masta2002)
+  581a34f1c3 avformat/hls: CENC key tags of a BYTERANGE part that continues the request (Masta2002)
+  76480da69e avformat/mpegts: export the stream id side data again (Masta2002)
+  59547beb14 avformat/hls: ask again for a key after an error that may pass (Masta2002)
+  0274658400 avformat/hls: fail a key:// key that is not 32 hex digits (Masta2002)
+  a84e0ef2bb avformat/hls: drop the prefetched segment when resyncing after a sequence wrap (Masta2002)
+  b92a73fef5 avformat/dashdec, avformat/mov: do not print content keys (Masta2002)
+  7a1af7dcb3 avformat/hls: load subtitle renditions on demand (Masta2002)
+  91748d10cb avformat/hls: honour EXT-X-START and live_start_index for EVENT playlists (Masta2002)
+  0c72c9c14d dashdec+hls: take cenc_decryption_key_url from the manifest/playlist (skyjet18)
+
+Upstream-Status: Inappropriate [test programs of this patch set, not part of the build]
+---
+ libavformat/Makefile          |    2 +
+ libavformat/tests/dash_http.c |  130 +++++
+ libavformat/tests/hls_http.c  |  156 +++++
+ tests/dash_http.py            |  809 ++++++++++++++++++++++++++
+ tests/hls_http.py             | 1018 +++++++++++++++++++++++++++++++++
+ tests/hls_subtitle.py         |  244 ++++++++
+ tests/mpegts_stream_id.py     |  111 ++++
+ 7 files changed, 2470 insertions(+)
+ create mode 100644 libavformat/tests/dash_http.c
+ create mode 100644 libavformat/tests/hls_http.c
+ create mode 100644 tests/dash_http.py
+ create mode 100644 tests/hls_http.py
+ create mode 100644 tests/hls_subtitle.py
+ create mode 100644 tests/mpegts_stream_id.py
+
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+index 50c0736729..9d27703117 100644
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -793,8 +793,10 @@ TESTPROGS-$(CONFIG_MOV_MUXER)            += movenc
+ TESTPROGS-$(CONFIG_MPEGTS_MUXER)         += mpegtsenc
+ TESTPROGS-$(CONFIG_MPEGTS_DEMUXER)       += mpegts_probe
+ TESTPROGS-$(CONFIG_HLS_DEMUXER)          += hls_selection
++TESTPROGS-$(CONFIG_HLS_DEMUXER)          += hls_http
+ TESTPROGS-$(CONFIG_HLS_DEMUXER)          += hls_subtitle
+ TESTPROGS-$(CONFIG_DASH_DEMUXER)         += dash_live
++TESTPROGS-$(CONFIG_DASH_DEMUXER)         += dash_http
+ TESTPROGS-$(CONFIG_NETWORK)              += noproxy
+ TESTPROGS-$(CONFIG_SRTP)                 += srtp
+ TESTPROGS-$(CONFIG_IMF_DEMUXER)          += imf
+diff --git a/libavformat/tests/dash_http.c b/libavformat/tests/dash_http.c
+new file mode 100644
+index 0000000000..d513ac6c87
+--- /dev/null
++++ b/libavformat/tests/dash_http.c
+@@ -0,0 +1,130 @@
++/* This file is part of FFmpeg, licensed under the GNU LGPL version 2.1 or later. */
++#include "libavutil/avassert.h"
++#include "libavformat/dashdec.c"
++
++static int64_t deadline;
++
++static int interrupted(void *opaque)
++{
++    return deadline && av_gettime_relative() >= deadline;
++}
++
++static int switch_test(AVFormatContext **ps, const char *url)
++{
++    AVFormatContext *s;
++    AVPacket *pkt = av_packet_alloc();
++    AVDictionary *options = NULL;
++    const int64_t targets[] = {0, 12375000, 4375000, 30375000, 32375000};
++    int audio[2], video = -1, n_audio = 0, ret, stage, i;
++
++    av_assert0(pkt);
++    av_dict_set(&options, "dash_subtitle_default_discard", "1", 0);
++    ret = avformat_open_input(ps, url, NULL, &options);
++    av_dict_free(&options);
++    if (ret < 0)
++        goto end;
++    s = *ps;
++    for (i = 0; i < s->nb_streams; i++) {
++        if (s->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && n_audio < 2)
++            audio[n_audio++] = i;
++        if (s->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
++            video = i;
++    }
++    av_assert0(n_audio == 2 && video >= 0);
++    s->streams[audio[1]]->discard = AVDISCARD_ALL;
++    for (stage = 0; stage < FF_ARRAY_ELEMS(targets); stage++) {
++        int selected = audio[stage & 1], seen[2] = {0};
++        int64_t progress[2] = {INT64_MIN, INT64_MIN};
++        if (stage) {
++            /* The newly selected component is closed while this seek runs. */
++            if (stage < 4) {
++                ret = avformat_seek_file(s, -1, INT64_MIN, targets[stage], INT64_MAX, 0);
++                if (ret < 0)
++                    goto end;
++            }
++            s->streams[audio[!(stage & 1)]]->discard = AVDISCARD_ALL;
++            s->streams[selected]->discard = AVDISCARD_DEFAULT;
++        }
++        for (i = 0; i < 3000; i++) {
++            int kind;
++            int64_t pts;
++            ret = av_read_frame(s, pkt);
++            if (ret < 0)
++                goto end;
++            av_assert0(pkt->stream_index == video || pkt->stream_index == selected);
++            kind = pkt->stream_index == selected;
++            pts = av_rescale_q(pkt->pts, s->streams[pkt->stream_index]->time_base,
++                               AV_TIME_BASE_Q);
++            if (!seen[kind]++)
++                printf("stage=%d type=%d first_us=%"PRId64"\n", stage, kind, pts);
++            progress[kind] = pts;
++            av_packet_unref(pkt);
++            if (progress[0] >= targets[stage] + 2000000 &&
++                progress[1] >= targets[stage] + 2000000)
++                break;
++        }
++        av_assert0(i < 3000);
++    }
++end:
++    av_packet_free(&pkt);
++    return ret;
++}
++
++int main(int argc, char **argv)
++{
++    AVFormatContext *s = avformat_alloc_context();
++    int ret;
++    av_assert0(s && argc >= 3);
++    s->interrupt_callback.callback = interrupted;
++    if (!strcmp(argv[1], "switch")) {
++        deadline = av_gettime_relative() + 15000000;
++        ret = switch_test(&s, argv[2]);
++        printf("result=%d\n", ret);
++        avformat_close_input(&s);
++        return ret < 0;
++    } else if (!strcmp(argv[1], "fragment")) {
++        char extensions[] = "ALL";
++        DASHContext c = {.allowed_extensions = extensions,
++            .max_url_size = MAX_URL_SIZE, .interrupt_callback = &s->interrupt_callback};
++        struct fragment fragment = {.url = argv[2], .size = -1};
++        struct representation rep = {.parent = s, .cur_seg = &fragment};
++        int64_t start = av_gettime_relative();
++        av_assert0(argc == 5);
++        c.is_live = atoi(argv[3]);
++        if (atoi(argv[4]))
++            deadline = start + atoi(argv[4]) * 1000;
++        s->priv_data = &c;
++        s->url = av_strdup(argv[2]);
++        av_assert0(s->url);
++        ret = open_media_fragment(&c, &rep);
++        printf("result=%d elapsed=%"PRId64"\n", ret, av_gettime_relative() - start);
++        ff_format_io_close(s, &rep.input);
++        forget_redirect(&c);
++        s->priv_data = NULL;
++        avformat_free_context(s);
++        return 0;
++    } else {
++        AVDictionary *options = NULL;
++        AVPacket *packet = av_packet_alloc();
++        int count = 0;
++        av_assert0(packet);
++        deadline = av_gettime_relative() + 10000000;
++        av_dict_set(&options, "dash_subtitle_default_discard", "1", 0);
++        ret = avformat_open_input(&s, argv[2], NULL, &options);
++        av_dict_free(&options);
++        if (ret >= 0) {
++            while (count < 400 && (ret = av_read_frame(s, packet)) >= 0) {
++                AVStream *stream = s->streams[packet->stream_index];
++                printf("packet=%d type=%d pts=%"PRId64" dts=%"PRId64"\n",
++                       packet->stream_index, stream->codecpar->codec_type,
++                       packet->pts, packet->dts);
++                count++;
++                av_packet_unref(packet);
++            }
++        }
++        printf("result=%d packets=%d\n", ret, count);
++        av_packet_free(&packet);
++        avformat_close_input(&s);
++        return count ? 0 : 1;
++    }
++}
+diff --git a/libavformat/tests/hls_http.c b/libavformat/tests/hls_http.c
+new file mode 100644
+index 0000000000..6a13ca0ffa
+--- /dev/null
++++ b/libavformat/tests/hls_http.c
+@@ -0,0 +1,156 @@
++/* This file is part of FFmpeg, licensed under the GNU LGPL version 2.1 or later. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "libavformat/avformat.h"
++#include "libavutil/avassert.h"
++#include "libavutil/adler32.h"
++#include "libavutil/time.h"
++
++static int64_t deadline;
++
++static uint32_t packet_hash(const AVPacket *pkt, const AVStream *st)
++{
++    int start = 0;
++    if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
++        for (int i = 0; i + 4 <= pkt->size; i++)
++            if (!memcmp(pkt->data + i, "\x00\x00\x01\x00", 4)) {
++                start = i;
++                break;
++            }
++    return av_adler32_update(1, pkt->data + start, pkt->size - start);
++}
++
++static int interrupted(void *opaque)
++{
++    return av_gettime_relative() >= deadline;
++}
++
++int main(int argc, char **argv)
++{
++    AVFormatContext *s = avformat_alloc_context();
++    AVPacket *pkt = av_packet_alloc();
++    AVDictionary *options = NULL;
++    int audio[3] = {-1, -1, -1}, n_audio = 0, video = -1, ret, initial, live;
++    int64_t target = 0, start = 0, started;
++
++    av_assert0((argc == 2 || argc == 4) && s && pkt);
++    if (argc == 2) {
++        ret = avformat_open_input(&s, argv[1], NULL, NULL);
++        if (ret < 0)
++            goto end;
++        ret = avformat_find_stream_info(s, NULL);
++        if (ret < 0)
++            goto end;
++        while ((ret = av_read_frame(s, pkt)) >= 0) {
++            AVStream *st = s->streams[pkt->stream_index];
++            printf("reference type=%d hash=%08x pts_us=%"PRId64"\n",
++                   st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO,
++                   packet_hash(pkt, st),
++                   av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q));
++            av_packet_unref(pkt);
++        }
++        if (ret == AVERROR_EOF)
++            ret = 0;
++        goto end;
++    }
++    initial = atoi(argv[2]);
++    live = atoi(argv[3]);
++    av_assert0(initial >= 0 && initial < 3 && (live == 0 || live == 1));
++    started = av_gettime_relative();
++    deadline = started + 60000000;
++    s->interrupt_callback.callback = interrupted;
++    if (getenv("HLS_START_INDEX"))
++        av_dict_set(&options, "live_start_index", getenv("HLS_START_INDEX"), 0);
++    ret = avformat_open_input(&s, argv[1], NULL, &options);
++    av_dict_free(&options);
++    if (ret < 0)
++        goto end;
++    ret = avformat_find_stream_info(s, NULL);
++    if (ret < 0)
++        goto end;
++    for (unsigned i = 0; i < s->nb_streams; i++) {
++        if (s->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
++            video = i;
++        else if (s->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
++            AVDictionaryEntry *name = av_dict_get(s->streams[i]->metadata, "comment", NULL, 0);
++            int index;
++
++            av_assert0(n_audio < 3);
++            av_assert0(name);
++            index = !strcmp(name->value, "embedded") ? 0 : atoi(name->value + 5);
++            av_assert0(index >= 0 && index < 3 && audio[index] == -1);
++            audio[index] = i;
++            n_audio++;
++        }
++    }
++    av_assert0(video >= 0 && n_audio == 3 && s->start_time != AV_NOPTS_VALUE);
++    start = target = s->start_time;
++    for (int stage = 0; stage < 7; stage++) {
++        int selected = audio[(initial + stage) % 3];
++        int seen[2] = {0};
++        int64_t progress[2] = {AV_NOPTS_VALUE, AV_NOPTS_VALUE};
++        int64_t stage_duration = live && stage == 0 && getenv("HLS_PACE") ?
++                                 14000000 : 2400000;
++
++        for (int i = 0; i < 3; i++)
++            s->streams[audio[i]]->discard =
++                audio[i] == selected ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
++        if (stage && !live) {
++            ret = avformat_seek_file(s, -1, INT64_MIN, target, INT64_MAX, 0);
++            if (ret < 0)
++                goto end;
++        }
++        for (int i = 0; i < 3000; i++) {
++            int kind;
++            int64_t timestamp;
++
++            ret = av_read_frame(s, pkt);
++            if (ret < 0)
++                goto end;
++            kind = pkt->stream_index == selected;
++            if (pkt->stream_index != video && !kind) {
++                av_packet_unref(pkt);
++                continue;
++            }
++            timestamp = av_rescale_q(pkt->dts,
++                                    s->streams[pkt->stream_index]->time_base,
++                                    AV_TIME_BASE_Q);
++            av_assert0(pkt->dts != AV_NOPTS_VALUE);
++            if (live && getenv("HLS_PACE")) {
++                int64_t wait = started + timestamp - start - av_gettime_relative();
++                if (wait > 0)
++                    av_usleep(wait);
++            }
++            if (getenv("HLS_TRACE_PACKETS"))
++                printf("packet stage=%d type=%d hash=%08x pts_us=%"PRId64"\n",
++                       stage, kind, packet_hash(pkt, s->streams[pkt->stream_index]),
++                       av_rescale_q(pkt->pts, s->streams[pkt->stream_index]->time_base,
++                                    AV_TIME_BASE_Q));
++            if (!seen[kind]++) {
++                printf("stage=%d type=%d first_us=%"PRId64" target_us=%"PRId64"\n",
++                       stage, kind, timestamp, target);
++                fflush(stdout);
++            }
++            /* A timestamp seek may return the preceding two-second segment. */
++            av_assert0(timestamp >= target - 2100000);
++            progress[kind] = timestamp;
++            av_packet_unref(pkt);
++            if (progress[0] >= target + stage_duration &&
++                progress[1] >= target + stage_duration)
++                break;
++        }
++        av_assert0(seen[0] && seen[1] &&
++                   progress[0] >= target + stage_duration &&
++                   progress[1] >= target + stage_duration);
++        av_assert0(llabs(progress[0] - progress[1]) < 1000000);
++        target = FFMAX(progress[0], progress[1]);
++    }
++    ret = 0;
++end:
++    fprintf(stderr, "result=%d\n", ret);
++    av_packet_free(&pkt);
++    avformat_close_input(&s);
++    return ret < 0;
++}
+diff --git a/tests/dash_http.py b/tests/dash_http.py
+new file mode 100644
+index 0000000000..7733c3ef17
+--- /dev/null
++++ b/tests/dash_http.py
+@@ -0,0 +1,809 @@
++"""Loopback tests for DASH recovery/startup/ranges, HLS discontinuities and CENC key requests."""
++
++import argparse
++import base64
++from collections import Counter
++import http.server
++from pathlib import Path
++import re
++import struct
++import subprocess
++import tempfile
++import threading
++import time
++from urllib.parse import parse_qs, urlsplit
++import xml.etree.ElementTree as ET
++
++
++def ffmpeg_run(*arguments):
++    """ffmpeg that may fail: (return code, stdout, stderr)."""
++    result = subprocess.run(arguments, capture_output=True, timeout=60)
++    return result.returncode, result.stdout.decode(), result.stderr.decode(errors="replace")
++
++
++def crc_streams(output):
++    """framecrc output -> {stream: [(size, crc), ...]}"""
++    streams = {}
++    for line in output.splitlines():
++        if line.startswith("#") or not line.strip():
++            continue
++        fields = [field.strip() for field in line.split(",")]
++        streams.setdefault(int(fields[0]), []).append((int(fields[4]), fields[5]))
++    return streams
++
++
++def pssh_boxes(data):
++    """whole pssh boxes -> [(system id hex, KIDs hex or None, data)]"""
++    boxes, pos = [], 0
++    while pos + 8 <= len(data):
++        size = int.from_bytes(data[pos:pos + 4], "big")
++        assert data[pos + 4:pos + 8] == b"pssh" and size >= 32, data
++        box = data[pos:pos + size]
++        version, kids, at = box[8], None, 28
++        if version:
++            count = int.from_bytes(box[28:32], "big")
++            kids = [box[32 + 16 * i:48 + 16 * i].hex() for i in range(count)]
++            at = 32 + 16 * count
++        length = int.from_bytes(box[at:at + 4], "big")
++        boxes.append((box[12:28].hex(), kids, box[at + 4:at + 4 + length]))
++        pos += size
++    assert pos == len(data), data
++    return boxes
++
++
++def pssh_box(system, payload, kids=None):
++    body = (b"\x01\x00\x00\x00" if kids else b"\x00\x00\x00\x00") + bytes.fromhex(system)
++    if kids:
++        body += len(kids).to_bytes(4, "big") + b"".join(bytes.fromhex(kid) for kid in kids)
++    body += len(payload).to_bytes(4, "big") + payload
++    return (len(body) + 8).to_bytes(4, "big") + b"pssh" + body
++
++
++def check_cenc_key_request(ffmpeg, top):
++    """decryption_key_url (mov) and cenc_decryption_key_url (DASH, HLS): the
++    key of every KID is requested once, through the outer context."""
++    root = top / "cenc"
++    root.mkdir()
++    widevine = "edef8ba979d64acea3c827dcd51d21ed"
++    playready = "9a04f07998404286ab92e65be0885f95"
++    kid_a, key_a = "00112233445566778899aabbccddeeff", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
++    kid_b, key_b = "ffeeddccbbaa99887766554433221100", "a0b1c2d3e4f5061728394a5b6c7d8e9f"
++    kid_t = "1234567890abcdef1234567890abcdef"  # the second track of the MP4
++    pcm = root / "input.pcm"
++    pcm.write_bytes(bytes((i * 7919 + (i >> 9) * 31) & 0xFF for i in range(48000 * 4 * 3)))
++    clear = {}
++    for name, rate in (("a", "64k"), ("b", "96k")):
++        clear[name] = root / f"clear-{name}.mp4"
++        run(ffmpeg, "-y", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", str(pcm),
++            "-c:a", "aac", "-b:a", rate, str(clear[name]))
++    reference = {name: crc_streams(run(ffmpeg, "-i", str(path), "-c", "copy", "-f", "framecrc", "-"))[0]
++                 for name, path in clear.items()}
++
++    # one DASH representation (and HLS playlist) per key: the dash muxer
++    # encrypts all its representations with the same key
++    ns = {"d": "urn:mpeg:dash:schema:mpd:2011", "cenc": "urn:mpeg:cenc:2013"}
++    ET.register_namespace("", ns["d"])
++    ET.register_namespace("cenc", ns["cenc"])
++    representations = []
++    for name, source, kid, key in (("a", "a", kid_a, key_a), ("b", "b", kid_b, key_b),
++                                   ("c", "b", kid_a, key_a)):
++        directory = root / name
++        directory.mkdir()
++        run(ffmpeg, "-y", "-i", str(clear[source]), "-c", "copy", "-f", "dash",
++            "-seg_duration", "1", "-use_template", "1", "-use_timeline", "1",
++            "-init_seg_name", "init.m4s", "-media_seg_name", "seg-$Number%05d$.m4s",
++            "-format_options", f"encryption_scheme=cenc-aes-ctr:encryption_key={key}:encryption_kid={kid}",
++            "-hls_playlist", "1", str(directory / "stream.mpd"))
++        mpd = ET.parse(directory / "stream.mpd").getroot()
++        adaptation = mpd.find(".//d:AdaptationSet", ns)
++        representation = adaptation.find("d:Representation", ns)
++        template = representation.find("d:SegmentTemplate", ns)
++        if template is None:
++            template = adaptation.find("d:SegmentTemplate", ns)
++            representation.append(template)
++        template.set("initialization", f"{name}/" + template.get("initialization"))
++        template.set("media", f"{name}/" + template.get("media"))
++        representation.set("id", name)
++        representations.append((mpd, adaptation, representation))
++    mpd, adaptation, _ = representations[0]
++    for child in list(adaptation):
++        if child.tag != f"{{{ns['d']}}}Representation":
++            adaptation.remove(child)
++    wv_box = pssh_box(widevine, b"ep3 test, any KID")
++    pr_box = pssh_box(playready, b"ep3 test, only B", [kid_b])
++    protection = ET.Element(f"{{{ns['d']}}}ContentProtection",
++                            schemeIdUri=f"urn:uuid:{widevine}")
++    ET.SubElement(protection, f"{{{ns['cenc']}}}pssh").text = "\n  " + base64.b64encode(wv_box).decode() + "\n"
++    adaptation.insert(0, protection)
++    for _, _, representation in representations[1:]:
++        adaptation.append(representation)
++    protection = ET.Element(f"{{{ns['d']}}}ContentProtection",
++                            schemeIdUri=f"urn:uuid:{playready}")
++    ET.SubElement(protection, f"{{{ns['cenc']}}}pssh").text = base64.b64encode(pr_box).decode()
++    representations[1][2].insert(0, protection)
++    (root / "keys.mpd").write_bytes(ET.tostring(mpd))
++
++    # MP4 with two tracks: encrypted with one key, the KID of the second
++    # track changed afterwards, so that each track has its own KID. Read
++    # over http: the protocol whitelist of a local file ("file,crypto,data")
++    # would not let the key request out.
++    two = root / "two.mp4"
++    run(ffmpeg, "-y", "-i", str(clear["a"]), "-i", str(clear["b"]), "-map", "0", "-map", "1",
++        "-c", "copy", "-encryption_scheme", "cenc-aes-ctr", "-encryption_key", key_a,
++        "-encryption_kid", kid_a, str(two))
++    data = bytearray(two.read_bytes())
++    tenc = [m.start() for m in re.finditer(b"tenc", data)]
++    assert len(tenc) == 2, tenc
++    assert data[tenc[1] + 12:tenc[1] + 28] == bytes.fromhex(kid_a)
++    data[tenc[1] + 12:tenc[1] + 28] = bytes.fromhex(kid_t)
++    two.write_bytes(bytes(data))
++
++    answers = {}
++    requests = []
++    key_paths = []
++
++    class Handler(http.server.BaseHTTPRequestHandler):
++        protocol_version = "HTTP/1.1"
++
++        def do_GET(self):
++            url = urlsplit(self.path)
++            status, payload = 200, b""
++            redirects = {"/redirect.mpd": "/nested/keys.mpd",
++                         "/redirect-master.m3u8": "/nested/master.m3u8",
++                         "/redirect-media.m3u8": "/b/tagged.m3u8"}
++            if url.path in redirects:
++                self.send_response(302)
++                self.send_header("Location", redirects[url.path])
++                self.send_header("Content-Length", "0")
++                self.end_headers()
++                return
++            if url.path in ("/key", "/nested/key", "/b/key"):
++                query = parse_qs(url.query, keep_blank_values=True)
++                kid = query["kid"][0]
++                pssh = base64.b64decode(query["pssh"][0]) if query.get("pssh", [""])[0] else b""
++                requests.append((kid, query.get("type", [None])[0], pssh))
++                key_paths.append(url.path)
++                answer = answers.get(kid, 404)
++                if isinstance(answer, list):  # one answer per request, the last one stays
++                    answer = answer.pop(0) if len(answer) > 1 else answer[0]
++                if isinstance(answer, int):
++                    status = answer
++                else:
++                    payload = answer
++            else:
++                file = root / url.path.lstrip("/")
++                if file.is_file():
++                    payload = file.read_bytes()
++                else:
++                    status = 404
++            match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
++            if status == 200 and match:
++                total = len(payload)
++                start = int(match[1])
++                end = min(int(match[2]) if match[2] else total - 1, total - 1)
++                payload, status = payload[start:end + 1], 206
++            self.send_response(status)
++            if status == 206:
++                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
++            self.send_header("Content-Length", str(len(payload)))
++            self.end_headers()
++            try:
++                self.wfile.write(payload)
++            except (BrokenPipeError, ConnectionResetError):
++                pass
++
++        def log_message(self, *_):
++            pass
++
++    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++    thread = threading.Thread(target=server.serve_forever, daemon=True)
++    thread.start()
++    base = f"http://127.0.0.1:{server.server_port}"
++    key_url = base + "/key?kid={kid}&type={type}&pssh={pssh}"
++
++    def read(*options):
++        requests.clear()
++        code, output, log = ffmpeg_run(ffmpeg, "-hide_banner", *options, "-map", "0",
++                                       "-c", "copy", "-f", "framecrc", "-")
++        return code, crc_streams(output), log
++
++    def decrypted(packets, name):
++        """all packets are clear packets of that source, at most two missing"""
++        return set(packets) <= set(reference[name]) and len(packets) >= len(reference[name]) - 2
++
++    try:
++        # without a key the packets stay encrypted (the test media is encrypted)
++        _, streams, log = read("-i", base + "/keys.mpd")
++        assert len(streams) == 3 and not requests, (streams.keys(), requests, log)
++        assert all(len(set(packets) & set(reference["a"] + reference["b"])) < 3
++                   for packets in streams.values()), log
++
++        # DASH: three representations, two KIDs; the key of A as hex, the
++        # one of B as 16 bytes
++        answers.update({kid_a: (" " + key_a.upper() + "\r\n").encode(), kid_b: bytes.fromhex(key_b)})
++        code, streams, log = read("-cenc_decryption_key_url", key_url, "-i", base + "/keys.mpd")
++        assert code == 0, log
++        assert len(streams) == 3, (streams.keys(), log)
++        assert decrypted(streams[0], "a") and decrypted(streams[1], "b") and decrypted(streams[2], "b"), log
++        assert sorted(kid for kid, _, _ in requests) == sorted([kid_a, kid_b]), requests
++        for kid, kind, pssh in requests:
++            assert kind == "audio", requests
++            boxes = pssh_boxes(pssh)
++            if kid == kid_a:
++                assert boxes == [(widevine, None, b"ep3 test, any KID")], boxes
++            else:
++                assert boxes == [(widevine, None, b"ep3 test, any KID"),
++                                 (playready, [kid_b], b"ep3 test, only B")], boxes
++        print("PASS CENC key request, DASH: one request per KID for three representations, "
++              "hex and binary answers, MPD pssh boxes per KID")
++
++        nested = root / "nested"
++        nested.mkdir()
++        nested_mpd = ET.fromstring(ET.tostring(mpd))
++        for template in nested_mpd.findall(".//d:SegmentTemplate", ns):
++            for attribute in ("initialization", "media"):
++                template.set(attribute, "../" + template.get(attribute))
++        manifest_key = ET.SubElement(nested_mpd, f"{{{ns['d']}}}cenc_decryption_key_url")
++        query = "?kid={kid}&type={type}&pssh={pssh}"
++        for template, manifest_path, expected_path in (
++            ("key" + query, "/nested/keys.mpd?token=manifest", "/nested/key"),
++            ("../key" + query, "/nested/keys.mpd", "/key"),
++            ("/key" + query, "/nested/keys.mpd", "/key"),
++            (key_url, "/nested/keys.mpd", "/key"),
++            (f"//127.0.0.1:{server.server_port}/key" + query, "/nested/keys.mpd", "/key"),
++            ("key" + query, "/redirect.mpd", "/nested/key"),
++        ):
++            manifest_key.text = template
++            (nested / "keys.mpd").write_bytes(ET.tostring(nested_mpd))
++            key_paths.clear()
++            code, streams, log = read("-cenc_decryption_key_url", base + "/wrong-key",
++                                      "-i", base + manifest_path)
++            assert code == 0 and len(streams) == 3, (template, log)
++            assert decrypted(streams[0], "a") and decrypted(streams[1], "b") and decrypted(streams[2], "b"), log
++            assert key_paths == [expected_path, expected_path], (template, key_paths, log)
++            assert sorted(kid for kid, _, _ in requests) == sorted([kid_a, kid_b]), requests
++        print("PASS DASH manifest key URL: relative, absolute, and redirected manifest URLs")
++
++        # a KID without a key: a clear error; its packets come encrypted with
++        # their encryption info, the other streams play on. A refused request
++        # or an answer that is not a key is final (one request); a 404 is
++        # asked again after 2 s (the read takes less, but leave room)
++        for answer, message, most in ((404, f"No key for KID {kid_b} yet: ", 2),
++                                      (403, f"No key for KID {kid_b}: ", 1),
++                                      (b"not a key", f"No key for KID {kid_b}: the answer (9 bytes) is not a key", 1)):
++            answers[kid_b] = answer
++            requests.clear()
++            code, output, log = ffmpeg_run(ffmpeg, "-hide_banner", "-cenc_decryption_key_url", key_url,
++                                           "-i", base + "/keys.mpd", "-map", "0", "-c", "copy",
++                                           "-f", "framecrc", "-")
++            streams = crc_streams(output)
++            assert code == 0, log
++            assert message in log, log
++            assert 1 <= log.count("No key for KID") <= most, log
++            assert 1 <= [kid for kid, _, _ in requests].count(kid_b) <= most, requests
++            assert [kid for kid, _, _ in requests].count(kid_a) <= 1, requests
++            assert decrypted(streams[0], "a") and len(streams[1]) >= len(reference["b"]) - 2, log
++            assert set(streams[1]).isdisjoint(reference["b"]), "stream without a key decrypted?"
++            lines = [line for line in output.splitlines() if line.startswith("1,")]
++            assert lines and all("Encryption info" in line for line in lines), lines[:3]
++        answers[kid_b] = key_b.encode()
++        print("PASS CENC key request, DASH: a KID without a key (404, 403, not a key): clear error, "
++              "its packets stay encrypted with their encryption info, the others play")
++
++        # a key service that fails for a while (503): the failure is not
++        # kept, the KID is asked again after 2 s and the rest of the stream
++        # is decrypted. Read in real time, the media is 3 s long.
++        answers[kid_b] = [503, key_b.encode()]
++        requests.clear()
++        code, output, log = ffmpeg_run(ffmpeg, "-hide_banner", "-readrate", "1",
++                                       "-readrate_initial_burst", "0",
++                                       "-cenc_decryption_key_url", key_url,
++                                       "-i", base + "/b/master.m3u8", "-map", "0", "-c", "copy",
++                                       "-f", "framecrc", "-")
++        packets = crc_streams(output).get(0, [])
++        assert code == 0, log
++        assert [kid for kid, _, _ in requests] == [kid_b, kid_b], (requests, log)
++        assert f"No key for KID {kid_b} yet: " in log and "asking again in 2 s" in log, log
++        assert packets and packets[0] not in reference["b"], "decrypted before the key?"
++        assert set(packets[-10:]) <= set(reference["b"]), "not decrypted after the retry"
++        answers[kid_b] = key_b.encode()
++        print("PASS CENC key request, HLS fMP4: a 503 is not kept, the KID is asked again after 2 s "
++              "and the rest of the stream is decrypted")
++
++        # HLS fMP4 in CENC (no EXT-X-KEY, the KID is in the init segment)
++        code, streams, log = read("-cenc_decryption_key_url", key_url, "-i", base + "/b/master.m3u8")
++        assert code == 0, log
++        assert len(streams) == 1 and decrypted(streams[0], "b"), (streams.keys(), log)
++        assert [(kid, kind, pssh) for kid, kind, pssh in requests] == [(kid_b, "audio", b"")], requests
++        print("PASS CENC key request, HLS fMP4: the key of the KID requested once")
++
++        media = (root / "b" / "media_0.m3u8").read_text()
++        for location, template, playlist_url, expected_path in (
++            ("master", "key" + query, "/nested/master.m3u8?token=manifest", "/nested/key"),
++            ("master", "../key" + query, "/nested/master.m3u8", "/key"),
++            ("master", "/key" + query, "/nested/master.m3u8", "/key"),
++            ("master", key_url, "/nested/master.m3u8", "/key"),
++            ("master", f"//127.0.0.1:{server.server_port}/key" + query, "/nested/master.m3u8", "/key"),
++            ("master", "key" + query, "/redirect-master.m3u8", "/nested/key"),
++            ("media", "key" + query, "/b/tagged.m3u8", "/b/key"),
++            ("media", "key" + query, "/nested/master.m3u8", "/b/key"),
++            ("media", "key" + query, "/redirect-media.m3u8", "/b/key"),
++            ("media", "", "/b/tagged.m3u8", "/key"),
++        ):
++            tag = f"#EXT-X-CENC-DECRYPTION-KEY-URL:{template}\n"
++            master_tag = tag if location == "master" else ""
++            media_tag = tag if location == "media" else ""
++            (nested / "master.m3u8").write_text(
++                f"#EXTM3U\n{master_tag}#EXT-X-STREAM-INF:BANDWIDTH=96000\n/b/tagged.m3u8\n")
++            (root / "b" / "tagged.m3u8").write_text(
++                media.replace("#EXTM3U\n", "#EXTM3U\n" + media_tag, 1))
++            key_paths.clear()
++            fallback = key_url if not template else base + "/wrong-key"
++            code, streams, log = read("-cenc_decryption_key_url", fallback, "-i", base + playlist_url)
++            assert code == 0 and len(streams) == 1 and decrypted(streams[0], "b"), (template, log)
++            assert key_paths == [expected_path], (template, key_paths, log)
++            assert requests == [(kid_b, "audio", b"")], requests
++        print("PASS HLS playlist key URL: master/media, relative, absolute, redirects, and empty tag")
++
++        # HLS with CENC key tags: the init segments have no KID (tenc all
++        # zeros) and no pssh, the KEYID and the data: URIs of the tags are
++        # what the request gets. z1 and z2 are the same source with another
++        # key and the same init segment (no KID, same IV size); the
++        # playlists use the one of z1 for both.
++        for name, key in (("z1", key_a), ("z2", key_b)):
++            directory = root / name
++            directory.mkdir()
++            run(ffmpeg, "-y", "-i", str(clear["b"]), "-c", "copy", "-f", "dash",
++                "-seg_duration", "1", "-use_template", "1", "-use_timeline", "1",
++                "-init_seg_name", "init.m4s", "-media_seg_name", "seg-$Number%05d$.m4s",
++                "-format_options", f"encryption_scheme=cenc-aes-ctr:encryption_key={key}:"
++                f"encryption_kid={'0' * 32}", "-hls_playlist", "1", str(directory / "stream.mpd"))
++        segments, duration = [], None
++        for line in (root / "z1" / "media_0.m3u8").read_text().splitlines():
++            if line.startswith("#EXTINF:"):
++                duration = line
++            elif line and not line.startswith("#"):
++                segments.append((duration, line))
++        assert len(segments) >= 3, segments
++        kid_1, kid_2 = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
++        wv_1, wv_2 = pssh_box(widevine, b"ep3 hls, key 1"), pssh_box(widevine, b"ep3 hls, key 2")
++        pro = "<WRMHEADER/>".encode("utf-16-le")  # a PlayReady object, not a box
++
++        def key_tags(method, kid, box, playready_object=None):
++            tags = [f'#EXT-X-KEY:METHOD={method},KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",'
++                    f'KEYFORMATVERSIONS="1",KEYID=0x{kid.upper()},'
++                    f'URI="data:text/plain;base64,{base64.b64encode(box).decode()}"']
++            if playready_object:
++                tags.append(f'#EXT-X-KEY:METHOD={method},KEYFORMAT="com.microsoft.playready",'
++                            f'KEYFORMATVERSIONS="1",KEYID=0x{kid},URI="data:text/plain;charset=UTF-16;'
++                            f'base64,{base64.b64encode(playready_object).decode()}"')
++            # FairPlay next to them: not a key the hls demuxer could load
++            tags.append('#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT="com.apple.streamingkeydelivery",'
++                        'KEYFORMATVERSIONS="1",URI="skd://ep3-test"')
++            return tags
++
++        def playlist(name, parts):
++            """parts: (first segment index, directory, key tags)"""
++            lines = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-TARGETDURATION:2",
++                     "#EXT-X-PLAYLIST-TYPE:VOD", '#EXT-X-MAP:URI="z1/init.m4s"']
++            for index, (extinf, uri) in enumerate(segments):
++                for first, directory, tags in parts:
++                    if index == first:
++                        lines += tags
++                current = [directory for first, directory, _ in parts if first <= index][-1]
++                lines += [extinf, f"{current}/{uri}"]
++            (root / name).write_text("\n".join(lines + ["#EXT-X-ENDLIST", ""]))
++
++        playlist("keytags.m3u8", [(0, "z1", key_tags("SAMPLE-AES-CTR", kid_1, wv_1, pro))])
++        half = len(segments) // 2
++        # the same tags repeated in front of every segment of the first key,
++        # the second key named with SAMPLE-AES (cbcs) and a Widevine KEYFORMAT
++        playlist("rotation.m3u8", [(i, "z1", key_tags("SAMPLE-AES-CTR", kid_1, wv_1)) for i in range(half)] +
++                 [(half, "z2", key_tags("SAMPLE-AES", kid_2, wv_2))])
++        answers.update({kid_1: key_a.encode(), kid_2: key_b.encode()})
++
++        code, streams, log = read("-cenc_decryption_key_url", key_url, "-i", base + "/keytags.m3u8")
++        assert code == 0, log
++        assert len(streams) == 1 and decrypted(streams[0], "b"), (streams.keys(), log)
++        assert [(kid, kind) for kid, kind, _ in requests] == [(kid_1, "audio")], requests
++        playready_box = pssh_box(playready, pro)
++        assert pssh_boxes(requests[0][2]) == pssh_boxes(wv_1 + playready_box), requests
++        assert "skd://" not in log and "Unable to open key file" not in log, log
++        print("PASS CENC key request, HLS key tags: KEYID for an init segment without KID, "
++              "Widevine pssh and PlayReady object of the data: URIs, FairPlay tag ignored")
++
++        code, streams, log = read("-cenc_decryption_key_url", key_url, "-i", base + "/rotation.m3u8")
++        assert code == 0, log
++        assert len(streams) == 1 and decrypted(streams[0], "b"), (streams.keys(), log)
++        assert [(kid, kind, pssh_boxes(pssh)) for kid, kind, pssh in requests] == [
++            (kid_1, "audio", pssh_boxes(wv_1)), (kid_2, "audio", pssh_boxes(wv_2))], requests
++        print("PASS CENC key request, HLS key rotation: one request per KEYID with the pssh of its "
++              "tags, the cipher keyed again at the change, SAMPLE-AES with a Widevine KEYFORMAT")
++
++        # the same rotation with all segments as EXT-X-BYTERANGE parts of one
++        # file: consecutive parts are read with one request, the part where
++        # the key tags change must start a new one so that its KEYID applies
++        data, ranges = b"", []
++        for index, (extinf, uri) in enumerate(segments):
++            part = (root / ("z1" if index < half else "z2") / uri).read_bytes()
++            ranges.append((extinf, len(part), len(data)))
++            data += part
++        (root / "parts.m4s").write_bytes(data)
++        lines = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-TARGETDURATION:2",
++                 "#EXT-X-PLAYLIST-TYPE:VOD", '#EXT-X-MAP:URI="z1/init.m4s"']
++        for index, (extinf, size, offset) in enumerate(ranges):
++            if index < half:
++                lines += key_tags("SAMPLE-AES-CTR", kid_1, wv_1)
++            elif index == half:
++                lines += key_tags("SAMPLE-AES", kid_2, wv_2)
++            lines += [extinf, f"#EXT-X-BYTERANGE:{size}@{offset}", "parts.m4s"]
++        (root / "parts.m3u8").write_text("\n".join(lines + ["#EXT-X-ENDLIST", ""]))
++        code, streams, log = read("-cenc_decryption_key_url", key_url, "-i", base + "/parts.m3u8")
++        assert code == 0, log
++        # before: one request for all parts, the second key never asked for
++        assert [(kid, kind, pssh_boxes(pssh)) for kid, kind, pssh in requests] == [
++            (kid_1, "audio", pssh_boxes(wv_1)), (kid_2, "audio", pssh_boxes(wv_2))], requests
++        assert len(streams) == 1 and decrypted(streams[0], "b"), (streams.keys(), log)
++        print("PASS CENC key request, HLS key rotation in BYTERANGE parts of one file: "
++              "the KEYID of the second part set reaches the key request")
++
++        # MP4 with a KID per track; decryption_keys is asked first
++        answers[kid_t] = key_a.encode()
++        code, streams, log = read("-decryption_key_url", key_url, "-i", base + "/two.mp4")
++        assert code == 0, log
++        assert len(streams) == 2, (streams.keys(), log)
++        assert decrypted(streams[0], "a") and decrypted(streams[1], "b"), log
++        assert sorted(kid for kid, _, _ in requests) == sorted([kid_a, kid_t]), requests
++        code, streams, log = read("-decryption_keys", f"{kid_a}={key_a}",
++                                  "-decryption_key_url", key_url, "-i", base + "/two.mp4")
++        assert code == 0 and decrypted(streams[0], "a") and decrypted(streams[1], "b"), log
++        assert [kid for kid, _, _ in requests] == [kid_t], requests
++        answers[kid_t] = key_b.encode()  # a wrong key only breaks its track
++        code, streams, log = read("-decryption_key_url", key_url, "-i", base + "/two.mp4")
++        assert decrypted(streams[0], "a") and not decrypted(streams[1], "b"), log
++        print("PASS CENC key request, MP4: one request per track KID, decryption_keys first, "
++              "the key of a KID only for its track")
++    finally:
++        server.shutdown()
++        server.server_close()
++        thread.join()
++
++
++def run(*arguments):
++    result = subprocess.run(arguments, capture_output=True, timeout=20)
++    if result.returncode:
++        raise RuntimeError(result.stderr.decode(errors="replace"))
++    return result.stdout.decode()
++
++
++def check_segment_query(ffmpeg, root):
++    """url_add_query and inherit_manifest_query reach every segment url."""
++    template = (root / "static.mpd").read_text()
++    assert 'media="chunk-stream' in template, template
++    # a manifest whose segment urls carry the token already
++    (root / "tokened.mpd").write_text(re.sub(
++        r'((?:media|initialization)="[^"?]+)"', r'\1?token=abc"', template))
++    requests = []
++
++    class Handler(http.server.BaseHTTPRequestHandler):
++        protocol_version = "HTTP/1.1"
++
++        def do_GET(self):
++            path, _, query = self.path.partition("?")
++            requests.append(self.path)
++            file = root / path.lstrip("/")
++            status = 200
++            if not file.is_file():
++                status = 404
++            elif path.endswith(".m4s"):
++                parts = query.split("&") if query else []
++                if any(part not in parts for part in self.server.required):
++                    status = 403
++            payload = file.read_bytes() if status == 200 else b""
++            self.send_response(status)
++            self.send_header("Content-Length", str(len(payload)))
++            self.end_headers()
++            try:
++                self.wfile.write(payload)
++            except (BrokenPipeError, ConnectionResetError):
++                pass
++
++        def log_message(self, *_):
++            pass
++
++    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++    thread = threading.Thread(target=server.serve_forever, daemon=True)
++    thread.start()
++    base = f"http://127.0.0.1:{server.server_port}"
++    try:
++        for manifest, options, required, expected_query, success in (
++            ("static.mpd?token=abc", (), ["token=abc"], "", False),
++            ("static.mpd?token=abc", ("-inherit_manifest_query", "1"), ["token=abc"],
++             "token=abc", True),
++            ("static.mpd", ("-url_add_query", "auth=x%2Fy"), ["auth=x%2Fy"],
++             "auth=x%2Fy", True),
++            ("static.mpd?token=abc", ("-inherit_manifest_query", "1", "-url_add_query", "?auth=1"),
++             ["token=abc", "auth=1"], "token=abc&auth=1", True),
++            ("tokened.mpd?token=abc", ("-inherit_manifest_query", "1"), ["token=abc"],
++             "token=abc", True),
++        ):
++            requests.clear()
++            server.required = required
++            result = subprocess.run(
++                [ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-f", "dash", *options,
++                 "-i", f"{base}/{manifest}", "-map", "0", "-c", "copy", "-f", "null", "-"],
++                capture_output=True, timeout=60)
++            log = result.stderr.decode(errors="replace")[-4000:]
++            segments = [path for path in requests if ".m4s" in path]
++            assert segments, (manifest, options, requests, log)
++            assert all(path.partition("?")[2] == expected_query for path in segments), (
++                manifest, options, segments)
++            if success:
++                assert result.returncode == 0, (manifest, options, log)
++                assert len(segments) >= 10, segments
++            print(f"PASS DASH segment query manifest={manifest} options={list(options)}: "
++                  f"{len(segments)} segment requests with query '{expected_query}'")
++    finally:
++        server.shutdown()
++        server.server_close()
++        thread.join()
++
++
++def check_keys_not_logged(ffmpeg, root):
++    """Content keys do not reach the log, not even with -v debug: the DASH
++    keys of the options and of the manifest, and the key the mov demuxer
++    takes from decryption_keys. The command line itself is echoed at debug
++    level, those lines are left out."""
++    key, kid = "00112233445566778899aabbccddeeff", "0f0e0d0c0b0a09080706050403020100"
++    template = (root / "static.mpd").read_text()
++    (root / "keyed.mpd").write_text(
++        template.replace("<Representation ", f'<Representation cenc_decryption_key="{key}" ')
++                .replace("<Representation ", f'<Representation cenc_decryption_keys="{kid}={key}" ', 1))
++    assert "cenc_decryption_keys" in (root / "keyed.mpd").read_text(), template
++    run(ffmpeg, "-y", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", str(root / "input.pcm"),
++        "-t", "2", "-c:a", "aac", "-f", "mp4",
++        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
++        "-encryption_scheme", "cenc-aes-ctr", "-encryption_key", key,
++        "-encryption_kid", kid, str(root / "cenc.mp4"))
++
++    class Handler(http.server.SimpleHTTPRequestHandler):
++        def __init__(self, *arguments, **keywords):
++            super().__init__(*arguments, directory=str(root), **keywords)
++
++        def log_message(self, *_):
++            pass
++
++    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++    thread = threading.Thread(target=server.serve_forever, daemon=True)
++    thread.start()
++    base = f"http://127.0.0.1:{server.server_port}"
++    try:
++        for name, source, options in (
++            ("DASH option", f"{base}/static.mpd", ("-cenc_decryption_audio_key", key)),
++            ("DASH manifest", f"{base}/keyed.mpd", ()),
++            ("mov decryption_keys", f"{base}/cenc.mp4", ("-decryption_keys", f"{kid}={key}")),
++        ):
++            result = subprocess.run(
++                [ffmpeg, "-nostdin", "-hide_banner", "-v", "debug", *options,
++                 "-i", source, "-map", "0", "-c", "copy", "-f", "null", "-"],
++                capture_output=True, timeout=60)
++            log = result.stderr.decode(errors="replace")
++            assert result.returncode == 0, (name, log[-4000:])
++            leaks = [line for line in log.splitlines() if key in line.lower()
++                     and "option" not in line.lower() and "argument" not in line.lower()]
++            assert not leaks, (name, leaks)
++            print(f"PASS content key not logged at debug level: {name}")
++    finally:
++        server.shutdown()
++        server.server_close()
++        thread.join()
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--ffmpeg", required=True)
++    parser.add_argument("--driver", required=True)
++    args = parser.parse_args()
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-dash-http-") as directory:
++        root = Path(directory)
++        audio = root / "input.pcm"
++        audio.write_bytes(struct.pack("<hh", 4000, -4000) * 48000 * 8)
++        run(args.ffmpeg, "-y", "-f", "s16le", "-ar", "48000", "-ac", "2",
++            "-i", str(audio), "-map", "0:a", "-map", "0:a", "-c:a", "aac",
++            "-b:a:0", "64k", "-b:a:1", "96k", "-seg_duration", "1",
++            "-use_template", "1", "-use_timeline", "1", "-adaptation_sets",
++            "id=0,streams=0,1", "-f", "dash", str(root / "static.mpd"))
++        check_segment_query(args.ffmpeg, root)
++        check_keys_not_logged(args.ffmpeg, root)
++        run(args.ffmpeg, "-y", "-f", "s16le", "-ar", "48000", "-ac", "2",
++            "-i", str(audio), "-t", "3", "-c:a", "aac", "-seg_duration", "1",
++            "-single_file", "1", "-f", "dash", str(root / "range.mpd"))
++        video = root / "video.raw"
++        video.write_bytes(bytes([96]) * (16 * 16 * 3 // 2 * 25))
++        raw_video = ("-f", "rawvideo", "-pixel_format", "yuv420p",
++                     "-video_size", "16x16", "-i", str(video))
++        run(args.ffmpeg, "-y", "-stream_loop", "-1", "-f", "s16le",
++            "-ar", "48000", "-ac", "2", "-i", str(audio),
++            "-stream_loop", "-1", *raw_video, "-map", "1:v",
++            "-map", "0:a", "-map", "0:a", "-t", "40", "-c:a", "aac",
++            "-c:v", "mpeg2video", "-g", "12", "-bf", "2",
++            "-seg_duration", "1", "-single_file", "1", "-f", "dash",
++            str(root / "single.mpd"))
++        run(args.ffmpeg, "-y", "-f", "s16le", "-ar", "48000", "-ac", "2",
++            "-i", str(audio), *raw_video, "-map", "0:a", "-map", "1:v",
++            "-t", "1", "-c:a", "aac", "-c:v", "mpeg2video",
++            "-streamid", "0:256", "-streamid", "1:257", "-f", "mpegts", str(root / "av.ts"))
++        run(args.ffmpeg, "-y", *raw_video, "-c:v", "mpeg2video",
++            "-streamid", "0:257", "-f", "mpegts", str(root / "ad.ts"))
++        (root / "transition.m3u8").write_text(
++            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1,\nav.ts\n"
++            "#EXT-X-DISCONTINUITY\n#EXTINF:1,\nad.ts\n"
++            "#EXT-X-DISCONTINUITY\n#EXTINF:1,\nav.ts\n#EXT-X-ENDLIST\n",
++            encoding="ascii")
++        ns = {"d": "urn:mpeg:dash:schema:mpd:2011"}
++        ET.register_namespace("", ns["d"])
++        single = ET.parse(root / "single.mpd").getroot()
++        for representation in single.findall(".//d:Representation", ns):
++            segments = representation.find("d:SegmentList", ns)
++            initialization = segments.find("d:Initialization", ns)
++            segment_base = ET.Element(f"{{{ns['d']}}}SegmentBase")
++            segment_base.append(initialization)
++            representation.remove(segments)
++            representation.append(segment_base)
++        (root / "single.mpd").write_bytes(ET.tostring(single))
++        mpd = ET.parse(root / "static.mpd").getroot()
++        mpd.set("type", "dynamic")
++        mpd.set("minimumUpdatePeriod", "PT0S")
++        mpd.set("suggestedPresentationDelay", "PT3S")
++        mpd.attrib.pop("mediaPresentationDuration", None)
++        initial_mpd = ET.fromstring(ET.tostring(mpd))
++        for timeline in initial_mpd.findall(".//d:SegmentTimeline", ns):
++            assert len(timeline) == 2, ET.tostring(initial_mpd)
++            timeline[1].set("r", "1")
++        initial = ET.tostring(initial_mpd)
++        for template in mpd.findall(".//d:SegmentTemplate", ns):
++            timeline = template.find("d:SegmentTimeline", ns)
++            first = timeline[0]
++            start = int(first.get("t", "0"))
++            duration = int(first.get("d"))
++            repeat = int(first.get("r", "0"))
++            if repeat:
++                first.set("t", str(start + duration))
++                first.set("r", str(repeat - 1))
++            else:
++                timeline.remove(first)
++                timeline[0].set("t", str(start + duration))
++            template.set("startNumber", str(int(template.get("startNumber", "1")) + 1))
++        rotated = ET.tostring(mpd)
++        attempts = Counter()
++        requests = []
++        slow_representation = False
++        flaky_fragment = None
++
++        class Handler(http.server.BaseHTTPRequestHandler):
++            protocol_version = "HTTP/1.1"
++
++            def do_GET(self):
++                nonlocal flaky_fragment
++                attempts[self.path] += 1
++                requests.append((self.path, self.headers.get("Range")))
++                status, payload = 200, b"fragment"
++                if self.path.startswith("/late"):
++                    status = 404 if attempts[self.path] < 3 else 200
++                elif self.path.startswith("/missing"):
++                    status = 404
++                elif self.path.startswith("/forbidden"):
++                    status = 403
++                elif self.path == "/manifest.mpd":
++                    payload = initial if attempts[self.path] == 1 else rotated
++                else:
++                    if slow_representation and self.path == "/init-stream1.m4s":
++                        time.sleep(1.1)
++                    file = root / self.path.lstrip("/")
++                    if file.exists():
++                        payload = file.read_bytes()
++                    else:
++                        status = 404
++                    if slow_representation and self.path.startswith("/chunk-stream0-"):
++                        if flaky_fragment is None:
++                            flaky_fragment = self.path
++                        if self.path == flaky_fragment and attempts[self.path] < 3:
++                            status = 404
++                range_header = self.headers.get("Range")
++                total = len(payload)
++                if status == 200 and range_header:
++                    match = re.fullmatch(r"bytes=(\d+)-(\d*)", range_header)
++                    assert match, range_header
++                    start = int(match[1])
++                    end = min(int(match[2]) if match[2] else total - 1, total - 1)
++                    payload = payload[start:end + 1]
++                    status = 206
++                self.send_response(status)
++                if status == 206:
++                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
++                self.send_header("Content-Length", str(len(payload)))
++                self.end_headers()
++                try:
++                    self.wfile.write(payload)
++                except (BrokenPipeError, ConnectionResetError):
++                    pass
++
++            def handle(self):
++                try:
++                    super().handle()
++                except (BrokenPipeError, ConnectionResetError):
++                    pass
++
++            def log_message(self, *_):
++                pass
++
++        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        thread = threading.Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        base = f"http://127.0.0.1:{server.server_port}"
++        try:
++            output = run(args.driver, "switch", base + "/single.mpd")
++            starts = re.findall(r"stage=(\d+) type=(\d+) first_us=(-?\d+)", output)
++            assert len(starts) == 10, output
++            targets = (0, 12375000, 4375000, 30375000, 32375000)
++            for stage, kind, pts in starts:
++                # MPEG-2 GOP is 12 frames at 25 fps; AAC may need one
++                # preroll frame before the frame containing the seek point.
++                tolerance = 480000 if int(kind) == 0 else 43000
++                assert abs(int(pts) - targets[int(stage)]) <= tolerance, output
++            print("PASS single-file DASH: startup, fractional closed-track seeks and direct reactivation")
++            for path, live, cancel, expected, success in (
++                ("/late.m4s", 1, 0, 3, True),
++                ("/missing.m4s", 1, 0, 3, False),
++                ("/forbidden.m4s", 1, 0, 1, False),
++                ("/missing-vod.m4s", 0, 0, 1, False),
++                ("/missing-cancel.m4s", 1, 40, 1, False),
++            ):
++                output = run(args.driver, "fragment", base + path, str(live), str(cancel))
++                match = re.search(r"result=(-?\d+) elapsed=(\d+)", output)
++                result, elapsed = map(int, match.groups())
++                assert (result >= 0) == success, output
++                assert attempts[path] == expected, (path, attempts, output)
++                if cancel:
++                    assert elapsed < 250000, output
++                elif expected == 3:
++                    assert 800000 <= elapsed < 3000000, output
++            print("PASS actual HTTP retries: late/exhausted/forbidden/VOD/cancel and delay bounds")
++            slow_representation = True
++            output = run(args.driver, "manifest", base + "/manifest.mpd")
++            packets = re.findall(r"packet=(\d+) type=(\d+) pts=(-?\d+)", output)
++            first_pts = {}
++            for stream, kind, pts in packets:
++                first_pts.setdefault(stream, int(pts))
++            assert len(first_pts) == 2, output
++            assert max(first_pts.values()) - min(first_pts.values()) < 1024, first_pts
++            assert attempts["/manifest.mpd"] >= 2, requests
++            assert flaky_fragment and attempts[flaky_fragment] == 3, requests
++            assert any(re.search(r"chunk-stream[01]-0000[4-8]", path) for path, _ in requests), requests
++            assert all(header is None for path, header in requests if path.endswith(".m4s")), requests
++            print("PASS startup manifest rotation: both representations progress with shared media origin")
++            print("PASS standalone DASH segments: no unnecessary HTTP Range requests")
++            output = run(args.driver, "manifest", base + "/range.mpd")
++            assert "packet=" in output, output
++            ranges = [header for path, header in requests if path.endswith("-stream0.mp4")]
++            assert len(ranges) >= 3 and all(ranges), requests
++            assert len(set(ranges)) >= 3, ranges
++            print("PASS single-file DASH: distinct initialization and media byte ranges")
++            output = run(args.driver, "manifest", base + "/transition.m3u8")
++            packets = re.findall(r"packet=(\d+) type=(\d+) pts=(-?\d+)", output)
++            audio_streams = {stream for stream, kind, _ in packets if kind == "1"}
++            video_streams = {stream for stream, kind, _ in packets if kind == "0"}
++            assert len(audio_streams) == len(video_streams) == 1, output
++            assert audio_streams.isdisjoint(video_streams), output
++            assert attempts["/ad.ts"] and attempts["/av.ts"] >= 2, requests
++            assert output.count(f"packet={next(iter(audio_streams))} type=1") > 60, output
++            print("PASS HLS A/V -> video-only ad -> A/V: distinct stable slots and returning audio")
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join()
++        check_cenc_key_request(args.ffmpeg, root)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/hls_http.py b/tests/hls_http.py
+new file mode 100644
+index 0000000000..98baea6a88
+--- /dev/null
++++ b/tests/hls_http.py
+@@ -0,0 +1,1018 @@
++"""Generated mixed-TS HLS fixtures and loopback audio-switch regression."""
++
++import argparse
++import http.server
++import math
++import os
++from pathlib import Path
++import re
++import shutil
++import ssl
++import struct
++import subprocess
++import tempfile
++import threading
++import time
++import zlib
++
++
++def run(*arguments):
++    result = subprocess.run(arguments, capture_output=True, timeout=30)
++    if result.returncode:
++        raise RuntimeError(result.stdout.decode(errors="replace") +
++                           result.stderr.decode(errors="replace"))
++    return result.stdout.decode()
++
++
++def generate(root, ffmpeg, multiple=False, video_first=False, fragmented=False,
++             markers=False, duration=40, audio_offset=0):
++    video = root / "video.raw"
++    if markers:
++        with video.open("wb") as stream:
++            for frame in range(duration * 25):
++                stream.write(bytes(16 + (pixel * 17 + frame * 11 +
++                                        (frame // 20) * (pixel % 7)) % 220
++                                   for pixel in range(64 * 64)))
++                stream.write(bytes([128]) * (64 * 64 // 2))
++    else:
++        video.write_bytes(bytes([96]) * (64 * 64 * 3 // 2 * 25))
++    for track, frequency in enumerate((400, 800, 1200)):
++        audio = root / f"audio{track}.pcm"
++        cycle = b"".join(struct.pack("<hh", value, value)
++                         for i in range(48000)
++                         for value in [int(6000 * math.sin(2 * math.pi * frequency * i / 48000))])
++        if markers:
++            with audio.open("wb") as stream:
++                for second in range(duration):
++                    frequency = 400 + track * 1200 + second * 7
++                    stream.write(b"".join(struct.pack("<hh", value, value)
++                                         for i in range(48000)
++                                         for value in [int(6000 * math.sin(
++                                             2 * math.pi * frequency * i / 48000))]))
++        else:
++            audio.write_bytes(cycle * duration)
++        inputs = ("-stream_loop", "-1", "-f", "rawvideo", "-pixel_format",
++                  "yuv420p", "-video_size", "64x64", "-i", str(video)) if track == 0 else ()
++        extension = "m4s" if fragmented else "ts"
++        segment_options = ("-hls_segment_type", "fmp4", "-hls_fmp4_init_filename",
++                           f"track{track}-init.mp4") if fragmented else ()
++        run(ffmpeg, "-y", "-f", "s16le", "-ar", "48000", "-ac", "2",
++            "-i", str(audio), *inputs,
++            *(("-map", "1:v") if track == 0 and video_first else ()),
++            "-map", "0:a",
++            *(("-c:v", "mpeg2video", "-g", "25", "-bf", "0")
++              + (() if video_first else ("-map", "1:v"))
++              if track == 0 else ()), "-t", str(duration), "-c:a", "aac",
++            "-b:a", "96k", "-f", "hls", "-hls_time", "2",
++            "-hls_list_size", "0", *segment_options, "-hls_segment_filename",
++            str(root / f"track{track}-%03d.{extension}"),
++            "-output_ts_offset", str(audio_offset if track == 2 else 0),
++            str(root / f"track{track}.m3u8"))
++        playlist = root / f"track{track}.m3u8"
++        playlist.write_text(playlist.read_text().replace(
++            "#EXT-X-MEDIA-SEQUENCE:0", f"#EXT-X-MEDIA-SEQUENCE:{track * 100}"),
++            encoding="ascii")
++    for live in (False, True):
++        suffix = "-live" if live else ""
++        (root / f"master{suffix}.m3u8").write_text(
++            '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="embedded",'
++            'DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="sk"\n'
++            + "".join(f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="audio{i}",'
++                      f'DEFAULT=NO,AUTOSELECT=YES,LANGUAGE="{("en", "de")[i - 1]}",'
++                      f'URI="track{i}{suffix}.m3u8"\n'
++                      for i in (1, 2))
++            + '#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="a"\n'
++            f'track0{suffix}.m3u8\n', encoding="ascii")
++        if multiple:
++            master = "#EXTM3U\n"
++            for quality in range(3):
++                group = f"a{quality}"
++                for track, language in enumerate(("sk", "en", "de")):
++                    # Preserve the track prefix for the sliding-window handler.
++                    name = f"track{track}-quality{quality}{suffix}.m3u8"
++                    original = root / f"track{track}.m3u8"
++                    (root / name.replace("-live", "")).write_bytes(original.read_bytes())
++                    uri = f',URI="{name}"' if track else ""
++                    master += (f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="{group}",'
++                               f'NAME="{language}",LANGUAGE="{language}",'
++                               f'DEFAULT={"YES" if track == 0 else "NO"},AUTOSELECT=YES{uri}\n')
++                master += (f'#EXT-X-STREAM-INF:BANDWIDTH={500000 * (quality + 1)},'
++                           f'AUDIO="{group}"\ntrack0-quality{quality}{suffix}.m3u8\n')
++            (root / f"master{suffix}.m3u8").write_text(master, encoding="ascii")
++
++
++class HlsHandler(http.server.BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++
++    def do_GET(self):
++        root = self.server.root
++        path = self.path.lstrip("/")
++        self.server.requested.append(path)
++        unavailable = self.server.unavailable.get(path, 0)
++        if unavailable:
++            # a count of 503 answers before the file is served, -1: always
++            self.server.unavailable[path] = unavailable - (unavailable > 0)
++            self.send_error(503)
++            return
++        match = re.fullmatch(r"track\d-(\d+)\.(?:ts|m4s)", path)
++        if match:
++            self.server.latest_segment = max(self.server.latest_segment, int(match[1]))
++        if path.endswith("-live.m3u8") and path.startswith("track"):
++            original = (root / path.replace("-live", "")).read_text()
++            sequence = int(re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", original)[1])
++            segments = re.findall(r"(#EXTINF:[^\n]+\n[^\n]+\n)", original)
++            # Advance a shared live window as media is consumed, independently
++            # of how quickly the native demuxer reads it.
++            if self.server.realtime:
++                start = self.server.initial_window + int(
++                    (time.monotonic() - self.server.started) / 2)
++            else:
++                start = max(0, self.server.latest_segment - 3)
++            self.server.windows.append(start)
++            version = 6 if "#EXT-X-MAP:" in original else 3
++            data = (f"#EXTM3U\n#EXT-X-VERSION:{version}\n#EXT-X-TARGETDURATION:3\n"
++                    f"#EXT-X-MEDIA-SEQUENCE:{sequence + start}\n"
++                    + "".join(re.findall(r"#EXT-X-MAP:[^\n]+\n", original))
++                    + "".join(segments[start:start + 5])).encode()
++        else:
++            file = root / path.split("?", 1)[0]
++            if not file.is_file():
++                self.send_error(404)
++                return
++            data = file.read_bytes()
++        self.send_response(200)
++        self.send_header("Content-Length", str(len(data)))
++        self.end_headers()
++        try:
++            self.wfile.write(data)
++        except (BrokenPipeError, ConnectionResetError):
++            pass
++
++    def handle(self):
++        try:
++            super().handle()
++        except (BrokenPipeError, ConnectionResetError):
++            pass
++
++    def log_message(self, *_):
++        pass
++
++
++def serve(root, realtime=False, initial_window=0, tls=None):
++    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HlsHandler)
++    if tls:
++        server.socket = tls.wrap_socket(server.socket, server_side=True)
++    server.root = root
++    server.requested = []
++    server.unavailable = {}
++    server.latest_segment = 0
++    server.windows = []
++    server.realtime = realtime
++    server.initial_window = initial_window
++    server.started = time.monotonic()
++    thread = threading.Thread(target=server.serve_forever, daemon=True)
++    thread.start()
++    return server, thread
++
++
++def references(root, driver, audio_offset_us=None):
++    result = {}
++    for track in range(3):
++        output = run(driver, str(root / f"track{track}.m3u8"))
++        for kind, fingerprint, pts in re.findall(
++                r"reference type=(\d) hash=([0-9a-f]+) pts_us=(-?\d+)", output):
++            key = (track if int(kind) else -1, fingerprint)
++            result.setdefault(key, set()).add(int(pts))
++    if audio_offset_us is not None:
++        starts = [min(timestamp for (source, _), timestamps in result.items()
++                      if source == track for timestamp in timestamps)
++                  for track in range(3)]
++        assert abs(starts[2] - starts[0] - audio_offset_us) <= 1, (starts, audio_offset_us)
++    return result
++
++
++def check_timeline(output, reference, initial):
++    counts = [0, 0]
++    for stage, kind, fingerprint, pts in re.findall(
++            r"packet stage=(\d+) type=(\d) hash=([0-9a-f]+) pts_us=(-?\d+)", output):
++        track = (initial + int(stage)) % 3 if int(kind) else -1
++        expected = reference[(track, fingerprint)]
++        error = min(abs(int(pts) - timestamp) for timestamp in expected)
++        assert error <= 100000, (stage, kind, pts, sorted(expected), error)
++        counts[int(kind)] += 1
++    assert min(counts) > 100, counts
++
++
++def check_dead_key(ffmpeg):
++    """An AES-128 key that cannot be loaded is not requested again for every
++    try of every segment: a 404 once, a lasting 503 seg_max_retry + 1 times
++    and then only at segments further and further apart. A single 503 is
++    still retried and the stream then plays, and after three 503s in a row
++    (the limit without seg_max_retry) the next segment asks again and the
++    rest of the stream plays."""
++    retries = 3
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-dead-key-") as directory:
++        root = Path(directory)
++        (root / "video.raw").write_bytes(bytes([96]) * (64 * 64 * 3 // 2 * 25 * 10))
++        (root / "audio.pcm").write_bytes(bytes(48000 * 4 * 10))
++        (root / "aes.key").write_bytes(bytes(range(16)))
++        (root / "keyinfo").write_text(f"aes.key\n{root / 'aes.key'}\n", encoding="ascii")
++        run(ffmpeg, "-y", "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", "64x64",
++            "-framerate", "25", "-i", str(root / "video.raw"),
++            "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", str(root / "audio.pcm"),
++            "-c:v", "mpeg2video", "-g", "25", "-bf", "0", "-c:a", "aac", "-b:a", "96k",
++            "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
++            "-hls_key_info_file", str(root / "keyinfo"),
++            "-hls_segment_filename", str(root / "aes-%03d.ts"), str(root / "aes.m3u8"))
++        playlist = (root / "aes.m3u8").read_text()
++        assert 'URI="aes.key"' in playlist, playlist
++        segments = {file.name for file in root.glob("aes-*.ts")}
++        assert len(segments) >= 8, segments
++        for name in ("dead", "busy", "flaky", "outage"):
++            (root / f"{name}.m3u8").write_text(
++                playlist.replace('URI="aes.key"', f'URI="{name}.key"'), encoding="ascii")
++        for name in ("busy", "flaky", "outage"):
++            (root / f"{name}.key").write_bytes(bytes(range(16)))
++
++        server, thread = serve(root)
++        try:
++            for name, unavailable, max_retry, success, key_requests, lost in (
++                    ("dead", 0, retries, False, 1, 0),
++                    # the limit, then segments 1, 2, 4, 8 ... later
++                    ("busy", -1, retries, False, retries + 1 + len(segments).bit_length(), 0),
++                    ("flaky", 1, 1, True, 2, 0),
++                    # before: segment 4 and the rest skipped without a request
++                    ("outage", 3, 0, True, 4, 3)):
++                server.requested.clear()
++                server.unavailable = {f"{name}.key": unavailable} if unavailable else {}
++                result = subprocess.run(
++                    [ffmpeg, "-nostdin", "-hide_banner", "-v", "warning",
++                     "-seg_max_retry", str(max_retry),
++                     "-i", f"http://127.0.0.1:{server.server_port}/{name}.m3u8",
++                     "-map", "0", "-c", "copy", "-f", "null", "-"],
++                    capture_output=True, timeout=60)
++                log = result.stderr.decode(errors="replace")[-4000:]
++                count = server.requested.count(f"{name}.key")
++                # without the limit: one request per try of every segment
++                assert 1 <= count <= key_requests if not success else count == key_requests, (
++                    name, count, len(segments), log)
++                if success:
++                    assert result.returncode == 0, (name, log)
++                    played = {segment for segment in segments
++                              if int(segment[4:7]) >= lost}
++                    assert played <= set(server.requested), (
++                        name, sorted(played - set(server.requested)), log)
++                else:
++                    # the error still ends the open, no segment was read
++                    assert result.returncode, (name, log)
++                    assert not segments & set(server.requested), (name, server.requested)
++                    assert "is not requested again" in log, (name, log)
++                answers = {0: "404", -1: "always 503", 1: "one 503",
++                           3: "three 503"}[unavailable]
++                print(f"PASS HLS AES-128 key {name} ({answers}): "
++                      f"{count} key request(s) for {len(segments)} segments")
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join()
++
++
++def check_key_scheme(ffmpeg):
++    """key:// gives the AES-128 key as 32 hex digits. Another length or a
++    digit that is not hex fails the segments without reading them, before:
++    the segments were decrypted with the key of before (zeros) and handed
++    to the demuxer as garbage."""
++    key = bytes(range(16))
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-key-scheme-") as directory:
++        root = Path(directory)
++        (root / "video.raw").write_bytes(bytes([96]) * (64 * 64 * 3 // 2 * 25 * 4))
++        (root / "aes.key").write_bytes(key)
++        (root / "keyinfo").write_text(f"aes.key\n{root / 'aes.key'}\n", encoding="ascii")
++        run(ffmpeg, "-y", "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", "64x64",
++            "-framerate", "25", "-i", str(root / "video.raw"),
++            "-c:v", "mpeg2video", "-g", "25", "-bf", "0",
++            "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
++            "-hls_key_info_file", str(root / "keyinfo"),
++            "-hls_segment_filename", str(root / "aes-%03d.ts"), str(root / "aes.m3u8"))
++        playlist = (root / "aes.m3u8").read_text()
++        assert 'URI="aes.key"' in playlist, playlist
++        segments = {file.name for file in root.glob("aes-*.ts")}
++        cases = (("good", key.hex(), True),
++                 ("short", key.hex()[:30], False),
++                 ("nonhex", key.hex()[:30] + "zz", False))
++        for name, digits, _ in cases:
++            (root / f"{name}.m3u8").write_text(
++                playlist.replace('URI="aes.key"', f'URI="key://{digits}"'), encoding="ascii")
++
++        server, thread = serve(root)
++        try:
++            for name, digits, valid in cases:
++                server.requested.clear()
++                result = subprocess.run(
++                    [ffmpeg, "-nostdin", "-hide_banner", "-v", "warning",
++                     "-i", f"http://127.0.0.1:{server.server_port}/{name}.m3u8",
++                     "-map", "0", "-c", "copy", "-f", "framemd5", "-"],
++                    capture_output=True, timeout=60)
++                log = result.stderr.decode(errors="replace")[-4000:]
++                read = segments & set(server.requested)
++                if valid:
++                    assert result.returncode == 0 and read == segments, (name, server.requested, log)
++                    assert result.stdout.count(b"\n0,") >= 25, (name, log)
++                else:
++                    assert result.returncode, (name, log)
++                    assert not read, (name, sorted(read), log)
++                    assert b"\n0," not in result.stdout, (name, log)
++                    assert "Failed to parse key:// key" in log, (name, log)
++                    assert digits not in log, (name, log)
++                print(f"PASS HLS AES-128 key:// {name} ({len(digits)} digits): "
++                      f"{len(read)} of {len(segments)} segments read")
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join()
++
++
++def check_sequence_wrap(ffmpeg):
++    """A live playlist whose media sequence restarts (1000.. -> 10..) without
++    a discontinuity while the next segment is prefetched (http_multiple):
++    the resync to the live edge requests the segment it resynced to, before
++    the prefetched segment of the old sequence was played in its place."""
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-wrap-") as directory:
++        root = Path(directory)
++        (root / "video.raw").write_bytes(bytes([96]) * (64 * 64 * 3 // 2 * 25 * 12))
++        run(ffmpeg, "-y", "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", "64x64",
++            "-framerate", "25", "-i", str(root / "video.raw"),
++            "-c:v", "mpeg2video", "-g", "25", "-bf", "0",
++            "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
++            "-hls_segment_filename", str(root / "seg-%03d.ts"), str(root / "seg.m3u8"))
++        assert len(list(root.glob("seg-*.ts"))) >= 12, sorted(root.iterdir())
++
++        def playlist(prefix, sequence, finished):
++            return ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
++                    f"#EXT-X-MEDIA-SEQUENCE:{sequence}\n"
++                    + "".join(f"#EXTINF:1.000000,\n{prefix}-{sequence + index}.ts\n"
++                              for index in range(6))
++                    + ("#EXT-X-ENDLIST\n" if finished else "")).encode()
++
++        class WrapHandler(http.server.BaseHTTPRequestHandler):
++            protocol_version = "HTTP/1.1"
++
++            def do_GET(self):
++                path = self.path.lstrip("/")
++                requested.append(path)
++                match = re.fullmatch(r"([ab])-(\d+)\.ts", path)
++                if path == "live.m3u8":
++                    # the first load: sequence 1000.., every reload: 10.. (end)
++                    first = requested.count("live.m3u8") == 1
++                    data = playlist("a", 1000, False) if first else playlist("b", 10, True)
++                elif match:
++                    # slow segments, so that the reload falls between two
++                    # segments with the next one already prefetched
++                    time.sleep(0.3)
++                    index = int(match[2]) - 1000 if match[1] == "a" else int(match[2]) - 10 + 6
++                    data = (root / f"seg-{index:03d}.ts").read_bytes()
++                else:
++                    self.send_error(404)
++                    return
++                self.send_response(200)
++                self.send_header("Content-Length", str(len(data)))
++                self.end_headers()
++                try:
++                    self.wfile.write(data)
++                except (BrokenPipeError, ConnectionResetError):
++                    pass
++
++            def handle(self):
++                try:
++                    super().handle()
++                except (BrokenPipeError, ConnectionResetError):
++                    pass
++
++            def log_message(self, *_):
++                pass
++
++        requested = []
++        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), WrapHandler)
++        thread = threading.Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        try:
++            result = subprocess.run(
++                [ffmpeg, "-nostdin", "-hide_banner", "-v", "warning",
++                 "-http_multiple", "1", "-live_start_index", "0",
++                 "-i", f"http://127.0.0.1:{server.server_port}/live.m3u8",
++                 "-map", "0", "-c", "copy", "-f", "null", "-"],
++                capture_output=True, timeout=60)
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join()
++        log = result.stderr.decode(errors="replace")[-4000:]
++        assert result.returncode == 0, log
++        assert "resyncing to live edge (seq 14)" in log, (requested, log)
++        new = [path for path in requested if path.startswith("b-")]
++        # before: the prefetched a-10xx segment was played as segment 14 and
++        # the first new request was b-15
++        assert new[:2] == ["b-14.ts", "b-15.ts"], (requested, log)
++        print(f"PASS HLS live sequence wrap 1000 -> 10 with prefetch: resynced to {new[0]}")
++
++
++def check_event_start(ffmpeg):
++    """The first segment read from an unfinished playlist of six 1 s
++    segments: an EVENT playlist starts on its first segment, unless
++    #EXT-X-START applies (prefer_x_start) or live_start_index is set; a
++    live playlist starts three segments from the end or at #EXT-X-START,
++    a finished playlist on its first segment. Every later load of the
++    playlist is finished, so that the reading ends."""
++    cases = [("event", None, (), 0),
++             ("event", None, ("-live_start_index", "auto"), 0),
++             ("event", -2, (), 0),
++             ("event", -2, ("-prefer_x_start", "1"), 4),
++             ("event", None, ("-live_start_index", "-3"), 3),
++             ("event", None, ("-live_start_index", "1"), 1),
++             ("live", None, (), 3),
++             ("live", None, ("-live_start_index", "-3"), 3),
++             ("live", -2, ("-prefer_x_start", "1"), 4),
++             ("vod", None, ("-live_start_index", "-3"), 0)]
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-event-") as directory:
++        root = Path(directory)
++        (root / "video.raw").write_bytes(bytes([96]) * (64 * 64 * 3 // 2 * 25 * 6))
++        run(ffmpeg, "-y", "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", "64x64",
++            "-framerate", "25", "-i", str(root / "video.raw"),
++            "-c:v", "mpeg2video", "-g", "25", "-bf", "0",
++            "-f", "hls", "-hls_time", "1", "-hls_list_size", "0",
++            "-hls_segment_filename", str(root / "seg-%03d.ts"), str(root / "seg.m3u8"))
++        assert len(list(root.glob("seg-*.ts"))) >= 6, sorted(root.iterdir())
++
++        def playlist(kind, offset, finished):
++            return ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
++                    "#EXT-X-MEDIA-SEQUENCE:0\n"
++                    + ("#EXT-X-PLAYLIST-TYPE:EVENT\n" if kind == "event" else "")
++                    + (f"#EXT-X-START:TIME-OFFSET={offset}\n" if offset is not None else "")
++                    + "".join(f"#EXTINF:1.000000,\nseg-{index:03d}.ts\n" for index in range(6))
++                    + ("#EXT-X-ENDLIST\n" if finished else "")).encode()
++
++        class EventHandler(http.server.BaseHTTPRequestHandler):
++            protocol_version = "HTTP/1.1"
++
++            def do_GET(self):
++                path = self.path.lstrip("/")
++                requested.append(path)
++                match = re.fullmatch(r"(\d+)\.m3u8", path)
++                if match:
++                    kind, offset, _, _ = cases[int(match[1])]
++                    data = playlist(kind, offset, kind == "vod" or requested.count(path) > 1)
++                elif re.fullmatch(r"seg-\d+\.ts", path):
++                    data = (root / path).read_bytes()
++                else:
++                    self.send_error(404)
++                    return
++                self.send_response(200)
++                self.send_header("Content-Length", str(len(data)))
++                self.end_headers()
++                try:
++                    self.wfile.write(data)
++                except (BrokenPipeError, ConnectionResetError):
++                    pass
++
++            def handle(self):
++                try:
++                    super().handle()
++                except (BrokenPipeError, ConnectionResetError):
++                    pass
++
++            def log_message(self, *_):
++                pass
++
++        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EventHandler)
++        thread = threading.Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        failed = []
++        try:
++            for number, (kind, offset, options, expected) in enumerate(cases):
++                requested = []
++                result = subprocess.run(
++                    [ffmpeg, "-nostdin", "-hide_banner", "-v", "warning", *options,
++                     "-i", f"http://127.0.0.1:{server.server_port}/{number}.m3u8",
++                     "-map", "0", "-c", "copy", "-f", "null", "-"],
++                    capture_output=True, timeout=60)
++                log = result.stderr.decode(errors="replace")[-4000:]
++                segments = [int(path[4:7]) for path in requested if path.startswith("seg-")]
++                name = (f"{kind}" + (f" EXT-X-START:TIME-OFFSET={offset}" if offset is not None else "")
++                        + (" " + " ".join(options) if options else ""))
++                if result.returncode or not segments or segments[0] != expected:
++                    print(f"FAIL HLS start of {name}: expected segment {expected}, "
++                          f"read {segments[:1]} (exit {result.returncode})")
++                    failed.append((name, requested, log))
++                else:
++                    print(f"PASS HLS start of {name}: segment {expected}")
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join()
++        assert not failed, failed
++
++
++def check_tls(ffmpeg):
++    """The TLS options of the master playlist reach variant playlists, keys and segments."""
++    if not shutil.which("openssl") or not re.search(
++            r"^\s*https$", run(ffmpeg, "-hide_banner", "-protocols"), re.M):
++        print("SKIP HLS over https: no openssl tool or no https protocol")
++        return
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-tls-") as directory:
++        root = Path(directory)
++
++        def openssl(*arguments):
++            run("openssl", *arguments)
++
++        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
++                "-subj", "/CN=FFmpeg test CA", "-keyout", str(root / "ca.key"),
++                "-out", str(root / "ca.pem"),
++                "-addext", "basicConstraints=critical,CA:TRUE",
++                "-addext", "keyUsage=critical,keyCertSign,cRLSign")
++        for serial, (name, usage) in enumerate((("server", "serverAuth"),
++                                                ("client", "clientAuth")), 1):
++            (root / f"{name}.ext").write_text(
++                "basicConstraints=CA:FALSE\nsubjectKeyIdentifier=hash\n"
++                "authorityKeyIdentifier=keyid,issuer\n"
++                f"extendedKeyUsage={usage}\nsubjectAltName=IP:127.0.0.1\n",
++                encoding="ascii")
++            openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}",
++                    "-keyout", str(root / f"{name}.key"), "-out", str(root / f"{name}.csr"))
++            openssl("x509", "-req", "-days", "2", "-set_serial", str(serial),
++                    "-in", str(root / f"{name}.csr"), "-CA", str(root / "ca.pem"),
++                    "-CAkey", str(root / "ca.key"), "-extfile", str(root / f"{name}.ext"),
++                    "-out", str(root / f"{name}.pem"))
++
++        (root / "video.raw").write_bytes(bytes([96]) * (64 * 64 * 3 // 2 * 25 * 6))
++        (root / "audio.pcm").write_bytes(bytes(48000 * 4 * 6))
++        (root / "aes.key").write_bytes(bytes(range(16)))
++        (root / "keyinfo").write_text(f"aes.key\n{root / 'aes.key'}\n", encoding="ascii")
++        run(ffmpeg, "-y", "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", "64x64",
++            "-framerate", "25", "-i", str(root / "video.raw"),
++            "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", str(root / "audio.pcm"),
++            "-c:v", "mpeg2video", "-g", "25", "-bf", "0", "-c:a", "aac", "-b:a", "96k",
++            "-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
++            "-hls_key_info_file", str(root / "keyinfo"),
++            "-hls_segment_filename", str(root / "tls-%03d.ts"), str(root / "tls.m3u8"))
++        assert "#EXT-X-KEY:METHOD=AES-128" in (root / "tls.m3u8").read_text()
++        (root / "master.m3u8").write_text(
++            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\ntls.m3u8\n", encoding="ascii")
++        expected = {"master.m3u8", "tls.m3u8", "aes.key"} | {
++            file.name for file in root.glob("tls-*.ts")}
++        assert len(expected) >= 6, expected
++        ca = ("-ca_file", str(root / "ca.pem"))
++        client = ("-cert_file", str(root / "client.pem"), "-key_file", str(root / "client.key"))
++
++        for client_auth, options, success in ((False, (), False), (False, ca, True),
++                                              (True, ca, False), (True, ca + client, True)):
++            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
++            context.load_cert_chain(root / "server.pem", root / "server.key")
++            if client_auth:
++                context.verify_mode = ssl.CERT_REQUIRED
++                context.load_verify_locations(root / "ca.pem")
++            server, thread = serve(root, tls=context)
++            try:
++                result = subprocess.run(
++                    [ffmpeg, "-nostdin", "-hide_banner", "-v", "warning", *options,
++                     "-i", f"https://127.0.0.1:{server.server_port}/master.m3u8",
++                     "-map", "0", "-c", "copy", "-f", "null", "-"],
++                    capture_output=True, timeout=60)
++            finally:
++                server.shutdown()
++                server.server_close()
++                thread.join()
++            state = (client_auth, [option for option in options if option.startswith("-")])
++            log = result.stderr.decode(errors="replace")[-4000:]
++            if success:
++                assert result.returncode == 0, (state, log)
++                assert set(server.requested) == expected, (
++                    state, sorted(expected - set(server.requested)), log)
++            else:
++                # the certificate is checked: the master playlist itself fails
++                assert result.returncode and not server.requested, (state, server.requested, log)
++            print(f"PASS HLS over https client_auth={client_auth} options={state[1]}: "
++                  + ("all playlists, keys and segments read" if success else "refused"))
++
++
++class SlowHandler(http.server.BaseHTTPRequestHandler):
++    """Static files with byte ranges; the first request of a file in
++    server.slow is sent at server.slow_rate bytes per second."""
++    protocol_version = "HTTP/1.1"
++
++    def do_GET(self):
++        path = self.path.lstrip("/")
++        file = self.server.root / path
++        if not file.is_file():
++            self.send_error(404)
++            return
++        data = file.read_bytes()
++        start = 0
++        match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
++        if match:
++            start = int(match[1])
++        self.server.requested.append((path, start))
++        slow = path in self.server.slow and path not in self.server.trickled
++        if slow:
++            self.server.trickled.add(path)
++        self.send_response(206 if match else 200)
++        self.send_header("Accept-Ranges", "bytes")
++        if match:
++            self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
++        self.send_header("Content-Length", str(len(data) - start))
++        self.end_headers()
++        try:
++            if not slow:
++                self.wfile.write(data[start:])
++                return
++            step = self.server.slow_rate // 10
++            for offset in range(start, len(data), step):
++                self.wfile.write(data[offset:offset + step])
++                self.wfile.flush()
++                time.sleep(0.1)
++        except (BrokenPipeError, ConnectionResetError):
++            pass
++
++    def handle(self):
++        try:
++            super().handle()
++        except (BrokenPipeError, ConnectionResetError):
++            pass
++
++    def log_message(self, *_):
++        pass
++
++
++def check_low_speed(ffmpeg):
++    """low_speed_limit/low_speed_time end a read from a trickling server:
++    a reconnect at the current position with reconnect=1, the next segment
++    for HLS (the options reach the segment connections); off by default."""
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-http-low-speed-") as directory:
++        root = Path(directory)
++        (root / "video.raw").write_bytes(bytes([96]) * (64 * 64 * 3 // 2 * 25 * 8))
++        (root / "audio.pcm").write_bytes(b"".join(
++            struct.pack("<hh", value, value) for i in range(48000 * 8)
++            for value in [int(6000 * math.sin(2 * math.pi * 440 * i / 48000))]))
++        source = ("-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", "64x64",
++                  "-framerate", "25", "-i", str(root / "video.raw"),
++                  "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", str(root / "audio.pcm"),
++                  "-c:v", "mpeg2video", "-g", "25", "-bf", "0", "-c:a", "aac", "-b:a", "128k")
++        run(ffmpeg, "-y", *source, "-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
++            "-hls_segment_filename", str(root / "seg-%03d.ts"), str(root / "seg.m3u8"))
++        # raw PCM for the plain file: its demuxer reads straight through and
++        # never seeks, so every request after the first is a reconnect
++        rate = 20000
++        reference = (root / "audio.pcm").read_bytes()[:rate * 5]
++        (root / "slow.pcm").write_bytes(reference)
++        size = len(reference)
++        raw = ("-f", "s16le", "-ar", "48000", "-ac", "2")
++
++        def fetch(path, slow, *options, output=("-map", "0", "-c", "copy", "-f", "framemd5")):
++            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
++            server.daemon_threads = True
++            server.root = root
++            server.requested = []
++            server.slow = {slow}
++            server.trickled = set()
++            server.slow_rate = rate
++            thread = threading.Thread(target=server.serve_forever, daemon=True)
++            thread.start()
++            started = time.monotonic()
++            try:
++                result = subprocess.run(
++                    [ffmpeg, "-nostdin", "-hide_banner", "-v", "warning", *options,
++                     "-i", f"http://127.0.0.1:{server.server_port}/{path}",
++                     *output, "-"],
++                    capture_output=True, timeout=120)
++            finally:
++                server.shutdown()
++                server.server_close()
++                thread.join()
++            log = result.stderr.decode(errors="replace")
++            assert result.returncode == 0, (path, options, log[-4000:])
++            return (result.stdout, log, server.requested,
++                    time.monotonic() - started)
++
++        low_speed = ("-low_speed_limit", str(3 * rate), "-low_speed_time", "1")
++        trickle = size / rate
++        copy = ("-c", "copy", "-f", "s16le")
++
++        # off by default: the whole file at the slow rate, one request
++        output, log, requested, elapsed = fetch("slow.pcm", "slow.pcm", *raw, output=copy)
++        assert "Low speed" not in log, log[-4000:]
++        assert requested == [("slow.pcm", 0)], requested
++        assert output == reference
++        assert elapsed > trickle * 0.8, (elapsed, trickle)
++        print(f"PASS low speed off: {size} bytes read at {rate} bytes/s in {elapsed:.1f} s")
++
++        # with reconnect: one reconnect at the current position, the same data
++        output, log, requested, elapsed = fetch("slow.pcm", "slow.pcm", "-reconnect", "1",
++                                                *low_speed, *raw, output=copy)
++        assert log.count("Low speed") == 1, log[-4000:]
++        assert len(requested) == 2 and requested[0] == ("slow.pcm", 0), requested
++        assert requested[1][0] == "slow.pcm" and 0 < requested[1][1] < size, requested
++        assert output == reference
++        assert elapsed < trickle * 0.6, (elapsed, trickle)
++        print(f"PASS low speed with reconnect: reconnected at {requested[1][1]} "
++              f"after {elapsed:.1f} s instead of {trickle:.1f} s")
++
++        # HLS: the options of the playlist reach the segment connections; the
++        # slow segment is ended and the next one is read
++        slow = "seg-001.ts"
++        segments = sorted(file.name for file in root.glob("seg-*.ts"))
++        assert len(segments) >= 4 and slow in segments, segments
++        trickle = (root / slow).stat().st_size / rate
++        output, log, requested, elapsed = fetch("seg.m3u8", slow, *low_speed)
++        assert log.count("Low speed") == 1, log[-4000:]
++        assert set(segments) <= {path for path, _ in requested}, requested
++        assert [path for path, _ in requested].count(slow) == 1, requested
++        print(f"PASS low speed in HLS segments: {slow} ended after {elapsed:.1f} s "
++              f"({trickle:.1f} s at the slow rate), all segments requested")
++
++
++def check_cenc(ffmpeg):
++    """HLS with CENC (cenc-aes-ctr) encrypted fMP4 segments: the key reaches
++    the mov demuxer of the segments with seg_format_options."""
++    key, kid = "00112233445566778899aabbccddeeff", "0f0e0d0c0b0a09080706050403020100"
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-cenc-") as directory:
++        root = Path(directory)
++        (root / "video.raw").write_bytes(b"".join(
++            bytes([16 + frame * 3 % 200]) * (64 * 64) + bytes([128]) * (64 * 64 // 2)
++            for frame in range(25 * 6)))
++        (root / "audio.pcm").write_bytes(b"".join(
++            struct.pack("<hh", value, value) for i in range(48000 * 6)
++            for value in [int(6000 * math.sin(2 * math.pi * 440 * i / 48000))]))
++        run(ffmpeg, "-y", "-f", "rawvideo", "-pixel_format", "yuv420p",
++            "-video_size", "64x64", "-framerate", "25", "-i", str(root / "video.raw"),
++            "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", str(root / "audio.pcm"),
++            "-c:v", "mpeg4", "-g", "50", "-c:a", "aac", "-b:a", "96k", "-f", "mp4",
++            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
++            "-encryption_scheme", "cenc-aes-ctr", "-encryption_key", key,
++            "-encryption_kid", kid, str(root / "cenc.mp4"))
++
++        # split into an initialization section and one segment per fragment
++        data = (root / "cenc.mp4").read_bytes()
++        init, segments, position = b"", [], 0
++        while position < len(data):
++            size, kind = struct.unpack(">I4s", data[position:position + 8])
++            if size == 1:
++                size = struct.unpack(">Q", data[position + 8:position + 16])[0]
++            box = data[position:position + size]
++            position += size
++            if kind in (b"ftyp", b"moov"):
++                init += box
++            elif kind == b"moof":
++                segments.append(box)
++            elif kind == b"mdat":
++                segments[-1] += box
++        assert b"tenc" in init and len(segments) >= 3, (len(init), len(segments))
++        assert all(b"senc" in segment for segment in segments)
++        (root / "init.mp4").write_bytes(init)
++        playlist = ("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n"
++                    "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
++                    '#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,AA==",'
++                    'KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",'
++                    'KEYFORMATVERSIONS="1"\n#EXT-X-MAP:URI="init.mp4"\n')
++        for index, segment in enumerate(segments):
++            (root / f"cenc-{index}.m4s").write_bytes(segment)
++            playlist += f"#EXTINF:2.0,\ncenc-{index}.m4s\n"
++        (root / "cenc.m3u8").write_text(playlist + "#EXT-X-ENDLIST\n", encoding="ascii")
++
++        # packet hashes with ffprobe: it lists the packets of encrypted
++        # streams too, which ffmpeg cannot set up without decoding them
++        ffprobe = str(Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix))
++        if not Path(ffprobe).is_file():
++            print("SKIP HLS fMP4 cenc-aes-ctr: no ffprobe next to ffmpeg")
++            return
++
++        def hashes(source, *options):
++            output = run(ffprobe, "-v", "quiet", *options, "-show_data_hash", "MD5",
++                         "-show_entries", "packet=data_hash", "-of", "csv=p=0", source)
++            return sorted(line.strip() for line in output.splitlines() if line.strip())
++
++        reference = hashes(str(root / "cenc.mp4"), "-decryption_key", key)
++        encrypted = hashes(str(root / "cenc.mp4"))
++        assert len(reference) > 200 and len(set(reference) & set(encrypted)) < len(reference) // 10, (
++            "the file is not encrypted")
++        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
++        server.daemon_threads = True
++        server.root = root
++        server.requested = []
++        server.slow = set()
++        server.trickled = set()
++        thread = threading.Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        url = f"http://127.0.0.1:{server.server_port}/cenc.m3u8"
++        try:
++            assert hashes(url) == encrypted, "HLS without a key"
++            result = subprocess.run([ffprobe, "-v", "warning", url], capture_output=True, timeout=60)
++            log = result.stderr.decode(errors="replace")
++            assert result.returncode == 0 and "Segments are encrypted with SAMPLE-AES-CTR (CENC), " \
++                "no decryption_key" in log, log[-4000:]
++            assert "key file" not in log, log[-4000:]
++            print("PASS HLS fMP4 cenc-aes-ctr without a key: the encrypted packets, one warning")
++            for option in (f"decryption_key={key}", f"decryption_keys={kid}={key}"):
++                assert hashes(url, "-seg_format_options", option) == reference, option
++                print(f"PASS HLS fMP4 cenc-aes-ctr with seg_format_options {option.split('=')[0]}: "
++                      f"{len(reference)} packets as decrypted from the file")
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join()
++        requested = {path for path, _ in server.requested}
++        assert {"init.mp4", "cenc.m3u8"} | {f"cenc-{index}.m4s" for index in range(len(segments))} \
++            <= requested, requested
++
++
++def main():
++    checks = {"dead_key": check_dead_key, "key_scheme": check_key_scheme,
++              "sequence_wrap": check_sequence_wrap, "event_start": check_event_start,
++              "tls": check_tls,
++              "low_speed": check_low_speed, "cenc": check_cenc,
++              "mixed": None, "image_head": check_image_head}
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--ffmpeg", required=True)
++    parser.add_argument("--driver", required=True)
++    parser.add_argument("--realtime", action="store_true",
++                        help="Clock-driven windows, delayed external reactivation and nonzero initial window")
++    parser.add_argument("--only", action="append", choices=checks, metavar="CHECK",
++                        help="Run only this check, may be repeated (%(choices)s); "
++                             "--realtime runs mixed only")
++    args = parser.parse_args()
++    for name, check in checks.items():
++        if args.only and name not in args.only or args.realtime and name != "mixed":
++            continue
++        if check:
++            check(args.ffmpeg)
++        else:
++            check_mixed(args)
++
++
++def check_mixed(args):
++    """Mixed-TS HLS master playlists, VOD and live: seven audio/video
++    selections each, with the packet timeline against the reference."""
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-http-") as directory:
++        root = Path(directory)
++        generate(root, args.ffmpeg, markers=True, duration=70 if args.realtime else 40,
++                 audio_offset=0.18 if args.realtime else 0)
++        # A/V MPEG-TS muxing adds one 25-fps video frame of timestamp delay.
++        reference = references(root, args.driver, audio_offset_us=140000 if args.realtime else None)
++        server, thread = serve(root, realtime=args.realtime,
++                               initial_window=3 if args.realtime else 0)
++        base = f"http://127.0.0.1:{server.server_port}"
++        try:
++            for live in (False, True):
++                if args.realtime and not live:
++                    continue
++                for initial in (0, 1):
++                    server.started = time.monotonic()
++                    server.latest_segment = 0
++                    server.windows.clear()
++                    suffix = "-live" if live else ""
++                    result = subprocess.run(
++                        [args.driver, base + f"/master{suffix}.m3u8",
++                         str(initial), str(int(live))],
++                        env=dict(os.environ, HLS_TRACE_PACKETS="1",
++                                 **({"HLS_PACE": "1"} if args.realtime else {})),
++                        capture_output=True, timeout=60)
++                    output = result.stdout.decode()
++                    assert result.returncode == 0, (
++                        output[-4000:], result.stderr.decode()[-4000:])
++                    check_timeline(output, reference, initial)
++                    starts = re.findall(r"stage=(\d+) type=(\d+) first_us=(-?\d+) target_us=(-?\d+)",
++                                        output)
++                    assert len(starts) == 14, output
++                    for stage, kind, first, target in starts:
++                        assert abs(int(first) - int(target)) < (250000 if live else 2100000), (
++                            stage, kind, first, target)
++                    if live:
++                        assert max(server.windows) > 0, server.windows
++                    print(f"PASS mixed-TS HLS live={live} initial={initial}: "
++                          "seven selections with selected audio and video progress")
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join()
++
++
++def image_heads():
++    """Pictures as servers put them in front of MPEG-TS segments, each with
++    0x47 bytes 188 apart four times in its data (one packet short of the run
++    that marks the TS start)."""
++    def decoy(size):
++        data = bytearray((i * 7 + 3) % 256 for i in range(size))
++        data = bytearray(0x46 if b == 0x47 else b for b in data)
++        for k in range(4):
++            data[100 + k * 188] = 0x47
++        return bytes(data)
++
++    def chunk(kind, payload):
++        return (struct.pack(">I", len(payload)) + kind + payload
++                + struct.pack(">I", zlib.crc32(kind + payload) & 0xffffffff))
++
++    png = (b"\x89PNG\r\n\x1a\n"
++           + chunk(b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0))
++           + chunk(b"tEXt", b"Comment\0" + decoy(1500))
++           + chunk(b"IDAT", zlib.compress(b"".join(b"\0" + b"\x80" * 48 for _ in range(16))))
++           + chunk(b"IEND", b""))
++    payload = decoy(1501) + b"\0"
++    webp = (b"RIFF" + struct.pack("<I", 4 + 8 + len(payload)) + b"WEBP"
++            + b"VP8L" + struct.pack("<I", 1501) + payload)
++    filler = decoy(40000)
++    jpeg = (b"\xff\xd8\xff\xe0" + struct.pack(">H", 16) + b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"
++            + b"\xff\xfe" + struct.pack(">H", len(filler) + 2) + filler + b"\xff\xd9")
++    return {"PNG": png, "WebP": webp, "JPEG": jpeg}
++
++
++def check_image_head(ffmpeg):
++    """Segments with foreign names and a picture in front of the MPEG-TS data
++    are read from the TS data on (skip_image_head), plain and AES-128; the
++    packets are those of the same segments without the pictures. Plain TS and
++    fMP4 segments are read unchanged, and without the option the pictures
++    are not skipped."""
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-hls-image-head-") as directory:
++        root = Path(directory)
++        (root / "video.raw").write_bytes(bytes([96]) * (64 * 64 * 3 // 2 * 25 * 6))
++        (root / "audio.pcm").write_bytes(bytes(48000 * 4 * 6))
++        sources = ("-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", "64x64",
++                   "-framerate", "25", "-i", str(root / "video.raw"),
++                   "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", str(root / "audio.pcm"),
++                   "-c:v", "mpeg2video", "-g", "25", "-bf", "0", "-c:a", "aac", "-b:a", "96k",
++                   "-f", "hls", "-hls_time", "2", "-hls_list_size", "0")
++        run(ffmpeg, "-y", *sources, "-hls_segment_filename", str(root / "plain-%03d.ts"),
++            str(root / "plain.m3u8"))
++        run(ffmpeg, "-y", *sources, "-hls_segment_type", "fmp4",
++            "-hls_fmp4_init_filename", "fmp4-init.mp4",
++            "-hls_segment_filename", str(root / "fmp4-%03d.m4s"), str(root / "fmp4.m3u8"))
++        playlist = (root / "plain.m3u8").read_text()
++        segments = re.findall(r"^(plain-\d+\.ts)$", playlist, re.M)
++        assert len(segments) >= 3, playlist
++        heads = image_heads()
++        key, iv = bytes(range(16)), bytes(range(16, 32))
++        (root / "aes.key").write_bytes(key)
++        openssl = shutil.which("openssl")
++        variants = [("js", "PNG", "seg{}.js", False),
++                    ("noext", "WebP", "s/{}?token=0123abcd", False),
++                    ("jpeg", "JPEG", "video{}.jpeg", False)]
++        if openssl:
++            variants.append(("aes", "PNG", "img{}.png", True))
++        else:
++            print("SKIP image head with AES-128: no openssl tool")
++        (root / "s").mkdir()
++        for name, kind, pattern, encrypted in variants:
++            text = playlist
++            if encrypted:
++                text = text.replace("#EXTINF", f'#EXT-X-KEY:METHOD=AES-128,URI="aes.key",'
++                                               f'IV=0x{iv.hex()}\n#EXTINF', 1)
++            for number, segment in enumerate(segments):
++                uri = pattern.format(f"{name}{number}")
++                data = heads[kind] + (root / segment).read_bytes()
++                file = root / uri.split("?", 1)[0]
++                if encrypted:
++                    file.with_suffix(".plain").write_bytes(data)
++                    run(openssl, "enc", "-aes-128-cbc", "-K", key.hex(), "-iv", iv.hex(),
++                        "-in", str(file.with_suffix(".plain")), "-out", str(file))
++                else:
++                    file.write_bytes(data)
++                text = re.sub(rf"^{re.escape(segment)}$", lambda _: uri, text, flags=re.M)
++            (root / f"{name}.m3u8").write_text(text, encoding="ascii")
++
++        server, thread = serve(root)
++        base = f"http://127.0.0.1:{server.server_port}"
++
++        def packets(name, *options):
++            result = subprocess.run(
++                [ffmpeg, "-nostdin", "-hide_banner", "-v", "info", "-extension_picky", "0",
++                 *options, "-i", f"{base}/{name}.m3u8", "-map", "0", "-c", "copy",
++                 "-f", "framecrc", "-"], capture_output=True, timeout=60)
++            lines = [line for line in result.stdout.decode().splitlines()
++                     if line and not line.startswith("#")]
++            return result.returncode, lines, result.stderr.decode(errors="replace")
++
++        try:
++            code, reference, log = packets("plain")
++            assert code == 0 and len(reference) > 100, (code, log[-4000:])
++            assert "Skipped a" not in log, log[-4000:]
++            for name, kind, pattern, encrypted in variants:
++                code, lines, log = packets(name)
++                assert code == 0 and lines == reference, (name, code, len(lines), log[-4000:])
++                skipped = re.findall(r"Skipped a (\w+) image of (\d+) bytes", log)
++                assert skipped == [(kind, str(len(heads[kind])))], (name, skipped, log[-4000:])
++                code, lines, log = packets(name, "-skip_image_head", "0")
++                assert code != 0 or lines != reference, (name, log[-4000:])
++                print(f"PASS HLS image head {kind} in front of segments named {pattern}"
++                      + (" with AES-128" if encrypted else "")
++                      + ": skipped, the packets of the plain segments; not skipped with the option off")
++            for name in ("plain", "fmp4"):
++                code, on, log = packets(name)
++                assert code == 0 and len(on) > 100 and "Skipped a" not in log, (name, code, log[-4000:])
++                code, off, log = packets(name, "-skip_image_head", "0")
++                assert code == 0 and on == off, (name, code, log[-4000:])
++                print(f"PASS HLS {name} segments read unchanged with skip_image_head")
++        finally:
++            server.shutdown()
++            server.server_close()
++            thread.join()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/hls_subtitle.py b/tests/hls_subtitle.py
+new file mode 100644
+index 0000000000..6d636b0c84
+--- /dev/null
++++ b/tests/hls_subtitle.py
+@@ -0,0 +1,244 @@
++"""Loopback regression for segmented, sparse HLS subtitles."""
++
++import argparse
++import http.server
++from pathlib import Path
++import subprocess
++import tempfile
++import threading
++import time
++
++
++class Handler(http.server.SimpleHTTPRequestHandler):
++    def do_GET(self):
++        self.server.requests.append(self.path)
++        super().do_GET()
++
++    def log_message(self, *_):
++        pass
++
++
++def command(process, text, expect_error=False):
++    process.stdin.write(text + "\n")
++    process.stdin.flush()
++    result = []
++    while True:
++        line = process.stdout.readline()
++        if not line:
++            raise RuntimeError("subtitle test driver exited")
++        if line.startswith("done "):
++            failed = line.strip() != "done 0"
++            if failed != expect_error:
++                raise RuntimeError(line.strip())
++            return result
++        result.append(line.strip())
++
++
++def run_player(executable, *args):
++    with tempfile.TemporaryFile(mode="w+") as stdout, \
++         tempfile.TemporaryFile(mode="w+") as stderr:
++        process = subprocess.Popen([executable, *args], stdin=subprocess.PIPE,
++                                   stdout=stdout, stderr=stderr, text=True)
++        try:
++            process.wait(timeout=30)
++        finally:
++            if process.poll() is None:
++                process.kill()
++                process.wait()
++            process.stdin.close()
++        stderr.seek(0)
++        output = stderr.read()
++        assert process.returncode == 0, (process.returncode, output[-4000:])
++        return output
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--ffmpeg", required=True)
++    parser.add_argument("--driver", required=True)
++    parser.add_argument("--player", help="Optional exteplayer3 host build")
++    parser.add_argument("--empty", action="store_true")
++    args = parser.parse_args()
++    with tempfile.TemporaryDirectory(prefix="hls-subtitle-") as directory:
++        root = Path(directory)
++        subprocess.run([args.ffmpeg, "-loglevel", "error", "-y",
++                        "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
++                        "-t", "24", "-c:v", "mpeg2video", "-g", "20",
++                        "-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
++                        "-hls_segment_filename", str(root / "video-%03d.ts"),
++                        str(root / "video.m3u8")], check=True, timeout=30)
++        (root / "master.m3u8").write_text(
++            '#EXTM3U\n'
++            '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="Czech",LANGUAGE="cs",'
++            'DEFAULT=NO,AUTOSELECT=YES,URI="sub0.m3u8"\n'
++            '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="English",LANGUAGE="en",'
++            'DEFAULT=NO,AUTOSELECT=YES,URI="sub1.m3u8"\n'
++            '#EXT-X-STREAM-INF:BANDWIDTH=200000,SUBTITLES="s"\nvideo.m3u8\n',
++            encoding="ascii")
++        (root / "master-live.m3u8").write_text(
++            (root / "master.m3u8").read_text().replace(
++                "sub0.m3u8", "sub0-live.m3u8").replace(
++                "sub1.m3u8", "sub1-live.m3u8").replace(
++                "video.m3u8", "video-live.m3u8"), encoding="ascii")
++        (root / "video-live.m3u8").write_text(
++            (root / "video.m3u8").read_text().replace("#EXT-X-ENDLIST\n", ""),
++            encoding="ascii")
++        for track in range(2):
++            playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n'
++            live_playlist = playlist
++            for index in range(601):
++                name = f"sub{track}-{index:03d}.webvtt"
++                playlist += f"#EXTINF:2.000,\n{name}\n"
++                if index < 12:
++                    live_playlist += f"#EXTINF:2.000,\n{name}\n"
++                cue = ""
++                if not args.empty and index in (1, 3, 7, 9, 10, 11):
++                    second = index * 2
++                    cue = (f"00:00:{second:02d}.500 --> 00:00:{second:02d}.900\n"
++                           f"cue-{track}-{index}\n\n")
++                (root / name).write_text(
++                    "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:126000\n\n"
++                    + cue, encoding="ascii")
++            (root / f"sub{track}.m3u8").write_text(playlist + "#EXT-X-ENDLIST\n",
++                                                    encoding="ascii")
++            (root / f"sub{track}-live.m3u8").write_text(live_playlist, encoding="ascii")
++        server = http.server.ThreadingHTTPServer(
++            ("127.0.0.1", 0), lambda *a, **k: Handler(*a, directory=directory, **k))
++        server.requests = []
++        thread = threading.Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        process = subprocess.Popen(
++            [args.driver, f"http://127.0.0.1:{server.server_port}/master.m3u8"],
++            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++            text=True, bufsize=1)
++        try:
++            opened = process.stdout.readline()
++            assert opened.startswith("opened "), opened
++            assert not any("sub0" in p or "sub1" in p for p in server.requests), server.requests
++            command(process, "probe")
++            after_probe = list(server.requests)
++            assert not any("sub0" in p or "sub1" in p for p in after_probe), after_probe
++            streams = command(process, "streams")
++            assert sum(" cs" in line for line in streams) == 1, streams
++            assert sum(" en" in line for line in streams) == 1, streams
++            command(process, "select 0")
++            packets = command(process, "read 100")
++            requests = list(server.requests)
++            assert not any("sub1" in p for p in requests), requests
++            segments = [p for p in requests if "sub0-" in p and ".webvtt" in p]
++            assert len(segments) <= 7, segments
++            if args.empty:
++                assert not any(p.startswith("packet 3 ") for p in packets), packets
++                print("PASS 601 empty subtitle segments remain bounded")
++                return
++            assert any("cue-0-1" in p for p in packets), packets
++            command(process, "select -1")
++            count = len(server.requests)
++            command(process, "read 20")
++            assert not any("sub0-" in p for p in server.requests[count:])
++            command(process, "select 1")
++            packets = command(process, "read 80")
++            assert any("cue-1-7" in p for p in packets), packets
++            assert not any("sub0-" in p for p in server.requests[count:])
++            command(process, "seekany 4")
++            packets = command(process, "read 60")
++            assert any("cue-1-1" in p for p in packets), packets
++            assert next(int(p.split()[2]) for p in packets if "cue-1-1" in p) == 3900000, packets
++            assert any("cue-1-3" in p for p in packets), packets
++            command(process, "select 0")
++            command(process, "seek 2")
++            packets = command(process, "read 50")
++            assert any("cue-0-1" in p for p in packets), packets
++            assert command(process, "streams") == streams
++            # a missing or broken subtitle segment loses its cues, not the
++            # playback: the video and the next cues go on
++            command(process, "seek 2")
++            (root / "sub0-001.webvtt").unlink()
++            packets = command(process, "read 80")
++            assert not any("cue-0-1" in p for p in packets), packets
++            assert any("cue-0-3" in p for p in packets), packets
++            assert sum(p.startswith("packet 0 ") for p in packets) >= 30, packets
++            (root / "sub0-001.webvtt").write_text("not WebVTT\n", encoding="ascii")
++            command(process, "seek 2")
++            packets = command(process, "read 80")
++            assert not any("cue-0-1" in p for p in packets), packets
++            assert any("cue-0-3" in p for p in packets), packets
++            (root / "sub0-001.webvtt").write_text(
++                "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:126000\n\n"
++                "00:00:02.500 --> 00:00:02.900\ncue-0-1\n\n", encoding="ascii")
++            command(process, "seek 2")
++            packets = command(process, "read 80")
++            assert any("cue-0-1" in p for p in packets), packets
++            # segments in another format (MP4): the rendition is
++            # dropped after the first one, the playback goes on
++            sub1 = [root / f"sub1-{i:03d}.webvtt" for i in range(12)]
++            saved = [p.read_bytes() for p in sub1]
++            subprocess.run([args.ffmpeg, "-loglevel", "error", "-y",
++                            "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
++                            "-t", "1", "-c:v", "mpeg2video", "-f", "mp4",
++                            str(root / "fmp4.bin")], check=True, timeout=30)
++            for p in sub1:
++                p.write_bytes((root / "fmp4.bin").read_bytes())
++            command(process, "select 1")
++            command(process, "seek 0")
++            count = len(server.requests)
++            packets = command(process, "read 80")
++            loaded = [p for p in server.requests[count:] if "sub1-" in p]
++            assert len(loaded) == 1, loaded
++            assert not any(p.startswith("packet 3 ") for p in packets), packets
++            assert sum(p.startswith("packet 0 ") for p in packets) == 80, packets
++            for p, data in zip(sub1, saved):
++                p.write_bytes(data)
++            process.stdin.close()
++            assert process.wait(timeout=10) == 0
++            if args.player:
++                url = f"http://127.0.0.1:{server.server_port}/master.m3u8"
++                server.requests.clear()
++                output = run_player(args.player, url)
++                assert "S_TEXT/WEBVTT" in output, output[-4000:]
++                assert not any("sub0" in p or "sub1" in p for p in server.requests), server.requests
++                print("PASS exteplayer3 leaves unselected subtitles unloaded")
++                server.requests.clear()
++                output = run_player(args.player, "-9", "0", url)
++                assert "cue-0-1" in output, output[-4000:]
++                assert not any("sub1" in p for p in server.requests), server.requests
++                assert sum("sub0-" in p and ".webvtt" in p
++                           for p in server.requests) < 20, server.requests
++                print("PASS exteplayer3 startup subtitle selection")
++            server.requests.clear()
++            process = subprocess.Popen(
++                [args.driver, f"http://127.0.0.1:{server.server_port}/master-live.m3u8"],
++                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                text=True, bufsize=1)
++            assert process.stdout.readline().startswith("opened ")
++            command(process, "probe")
++            assert not any("sub0" in p or "sub1" in p for p in server.requests)
++            command(process, "select 0")
++            packets = command(process, "read 35")
++            segments = [p for p in server.requests if "sub0-" in p and ".webvtt" in p]
++            assert segments and int(segments[0].split("-")[-1].split(".")[0]) >= 8, segments
++            assert any("cue-0-9" in p or "cue-0-10" in p for p in packets), packets
++            live = ('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:4\n'
++                    + "".join(f'#EXTINF:2.000,\nsub0-{i:03d}.webvtt\n'
++                              for i in range(4, 12)))
++            (root / "sub0-live.m3u8").write_text(live, encoding="ascii")
++            time.sleep(2.2)
++            packets = command(process, "read 20")
++            assert server.requests.count("/sub0-live.m3u8") >= 2, server.requests
++            assert any("cue-0-11" in p for p in packets), packets
++            print("PASS lazy HLS subtitle selection, VOD seeks and live reload")
++        finally:
++            process.stdin.close()
++            try:
++                process.wait(timeout=10)
++            except subprocess.TimeoutExpired:
++                process.kill()
++                process.wait()
++            server.shutdown()
++            server.server_close()
++            thread.join()
++            assert process.returncode == 0, (process.returncode, process.stderr.read())
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/mpegts_stream_id.py b/tests/mpegts_stream_id.py
+new file mode 100644
+index 0000000000..7373720da9
+--- /dev/null
++++ b/tests/mpegts_stream_id.py
+@@ -0,0 +1,111 @@
++"""MPEG-TS demuxer: PES stream_id side data and unchanged packet payloads.
++
++Every packet read from MPEG-TS carries its PES stream_id as
++AV_PKT_DATA_MPEGTS_STREAM_ID side data, and the payload is the elementary
++stream data alone: the same sizes as the packets the encoder wrote, also
++after a TS -> TS remux with -c copy.
++"""
++
++import argparse
++import json
++import math
++import os
++from pathlib import Path
++import struct
++import subprocess
++import tempfile
++
++SIDE_DATA = "MPEGTS Stream ID"
++DURATION = 4
++
++
++def run(*arguments):
++    result = subprocess.run(arguments, capture_output=True, timeout=60)
++    if result.returncode:
++        raise RuntimeError(" ".join(map(str, arguments)) + "\n" +
++                           result.stdout.decode(errors="replace") +
++                           result.stderr.decode(errors="replace"))
++    return result.stdout.decode()
++
++
++def generate(root, ffmpeg):
++    video = root / "video.raw"
++    with video.open("wb") as stream:
++        for frame in range(DURATION * 25):
++            stream.write(bytes(16 + (pixel * 13 + frame * 7) % 220
++                               for pixel in range(64 * 64)))
++            stream.write(bytes([128]) * (64 * 64 // 2))
++    audio = root / "audio.pcm"
++    audio.write_bytes(b"".join(struct.pack("<hh", value, value)
++                               for i in range(48000 * DURATION)
++                               for value in [int(6000 * math.sin(2 * math.pi * 440 * i / 48000))]))
++    reference = root / "reference.nut"
++    run(ffmpeg, "-y", "-v", "error",
++        "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", "64x64",
++        "-framerate", "25", "-i", str(video),
++        "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", str(audio),
++        "-map", "0:v", "-map", "1:a",
++        "-c:v", "mpeg2video", "-g", "12", "-bf", "2", "-c:a", "ac3", "-b:a", "96k",
++        str(reference))
++    ts = root / "demux.ts"
++    run(ffmpeg, "-y", "-v", "error", "-i", str(reference), "-map", "0",
++        "-c", "copy", str(ts))
++    remux = root / "remux.ts"
++    run(ffmpeg, "-y", "-v", "error", "-i", str(ts), "-map", "0",
++        "-c", "copy", str(remux))
++    return reference, ts, remux
++
++
++def packets(ffprobe, path):
++    data = json.loads(run(ffprobe, "-v", "error", "-show_streams",
++                          "-show_packets", "-of", "json", str(path)))
++    types = {stream["index"]: stream["codec_type"] for stream in data["streams"]}
++    result = {}
++    for packet in data["packets"]:
++        side_data = [entry.get("side_data_type")
++                     for entry in packet.get("side_data_list", [])]
++        result.setdefault(types[packet["stream_index"]], []).append(
++            (int(packet["size"]), side_data))
++    return result
++
++
++def check(ffprobe, reference, ts, remux):
++    expected = packets(ffprobe, reference)
++    assert sorted(expected) == ["audio", "video"], expected.keys()
++    for path in (ts, remux):
++        got = packets(ffprobe, path)
++        assert sorted(got) == sorted(expected), (path.name, got.keys())
++        for kind, want in expected.items():
++            sizes = [size for size, _ in got[kind]]
++            want_sizes = [size for size, _ in want]
++            assert len(want_sizes) >= 20, (kind, len(want_sizes))
++            # the payload is the elementary stream alone: no side data
++            # appended to it, nothing lost
++            assert sizes == want_sizes, (path.name, kind, len(sizes), len(want_sizes),
++                                         [(i, a, b) for i, (a, b) in
++                                          enumerate(zip(sizes, want_sizes)) if a != b][:5])
++            # every PES packet exports its stream_id; a frame that the
++            # parser hands out only when flushed at the end has none
++            missing = sum(SIDE_DATA not in side_data for _, side_data in got[kind])
++            assert missing <= 2, (path.name, kind,
++                                  f"{missing} of {len(sizes)} packets without {SIDE_DATA!r}")
++        print(f"{path.name}: " + ", ".join(
++            f"{kind} {len(got[kind])} packets, sizes as encoded, {SIDE_DATA} present"
++            for kind in sorted(got)))
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--ffmpeg", required=True)
++    parser.add_argument("--ffprobe",
++                        help="default: ffprobe next to the ffmpeg tool")
++    args = parser.parse_args()
++    ffprobe = args.ffprobe or os.path.join(os.path.dirname(args.ffmpeg) or ".",
++                                           "ffprobe" + os.path.splitext(args.ffmpeg)[1])
++    with tempfile.TemporaryDirectory(prefix="ffmpeg-mpegts-sid-") as directory:
++        check(ffprobe, *generate(Path(directory), args.ffmpeg))
++    print("mpegts_stream_id: OK")
++
++
++if __name__ == "__main__":
++    main()

@@ -1,0 +1,415 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:48 +0100
+Subject: [PATCH] avformat/hls: hls_quality_mode and hls_audio_default_only
+
+hls_quality_mode 1/2 opens only the variant with the lowest/highest
+BANDWIDTH (no requests for the others), hls_audio_default_only opens only
+the DEFAULT=YES rendition of an audio group that has one. Duration and
+seekability come from the selected variant.
+
+FATE: fate-hls-selection (libavformat/tests/hls_selection.c).
+
+Default behaviour: unchanged: both options default to 0 (all variants
+and renditions are opened, preselect_playlists() returns at once).
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  e828fde18b avformat/hls: add native preselection and recover live sequence resets (skyjet18)
+
+Upstream-Status: Pending
+---
+ doc/demuxers.texi                 |  10 +++
+ libavformat/Makefile              |   1 +
+ libavformat/hls.c                 | 117 +++++++++++++++++++++++++----
+ libavformat/tests/hls_selection.c | 119 ++++++++++++++++++++++++++++++
+ tests/fate/libavformat.mak        |   5 ++
+ 5 files changed, 239 insertions(+), 13 deletions(-)
+ create mode 100644 libavformat/tests/hls_selection.c
+
+diff --git a/doc/demuxers.texi b/doc/demuxers.texi
+index 8603069949..3ff0c5f36d 100644
+--- a/doc/demuxers.texi
++++ b/doc/demuxers.texi
+@@ -559,6 +559,16 @@ available in a metadata key named "variant_bitrate".
+ It accepts the following options:
+ 
+ @table @option
++@item hls_quality_mode
++Preselect a variant before opening media playlists: 0 opens all variants
++(default), 1 selects the lowest advertised bandwidth, and 2 selects the highest.
++This limits the representations available until the input is reopened. Shared
++audio and subtitle renditions belonging to the selected variant remain available.
++
++@item hls_audio_default_only
++Open only default audio renditions in groups declaring a default. Groups without
++a default retain all renditions. Disabled by default.
++
+ @item live_start_index
+ segment index to start live streams at (negative values are from the end).
+ 
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+index dc7175b418..f63b042c5c 100644
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -790,6 +790,7 @@ FIFO-MUXER-TESTPROGS-$(CONFIG_NETWORK)   += fifo_muxer
+ TESTPROGS-$(CONFIG_FIFO_MUXER)           += $(FIFO-MUXER-TESTPROGS-yes)
+ TESTPROGS-$(CONFIG_FFRTMPCRYPT_PROTOCOL) += rtmpdh
+ TESTPROGS-$(CONFIG_MOV_MUXER)            += movenc
++TESTPROGS-$(CONFIG_HLS_DEMUXER)          += hls_selection
+ TESTPROGS-$(CONFIG_NETWORK)              += noproxy
+ TESTPROGS-$(CONFIG_SRTP)                 += srtp
+ TESTPROGS-$(CONFIG_IMF_DEMUXER)          += imf
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index d77bb97646..a909c17532 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -136,6 +136,9 @@ struct playlist {
+     struct segment **segments;
+     int needed;
+     int broken;
++    /* left out by hls_quality_mode / hls_audio_default_only: the playlist is
++     * never loaded and has no demuxer and no streams */
++    int excluded;
+     int64_t cur_seq_no;
+     int64_t last_seq_no;
+     /* #EXT-X-DISCONTINUITY: has_discontinuity is set once the playlist has
+@@ -293,6 +296,11 @@ typedef struct HLSContext {
+     int seg_max_retry;
+     AVIOContext *playlist_pb;
+     HLSCryptoContext  crypto_ctx;
++    int hls_quality_mode;
++    int hls_audio_default_only;
++    /* the variant whose main playlist tells duration and seekability:
++     * the one chosen by hls_quality_mode, else the first */
++    int selected_variant;
+ } HLSContext;
+ 
+ static void free_segment_dynarray(struct segment **segments, int n_segments)
+@@ -1330,15 +1338,15 @@ fail:
+     if (close_in)
+         ff_format_io_close(c->ctx, &in);
+     c->ctx->ctx_flags = c->ctx->ctx_flags & ~(unsigned)AVFMTCTX_UNSEEKABLE;
+-    if (!c->n_variants || !c->variants[0]->n_playlists ||
+-        !(c->variants[0]->playlists[0]->finished ||
+-          c->variants[0]->playlists[0]->type == PLS_TYPE_EVENT))
++    if (!c->n_variants || !c->variants[c->selected_variant]->n_playlists ||
++        !(c->variants[c->selected_variant]->playlists[0]->finished ||
++          c->variants[c->selected_variant]->playlists[0]->type == PLS_TYPE_EVENT))
+         c->ctx->ctx_flags |= AVFMTCTX_UNSEEKABLE;
+ 
+-    if (c->n_variants && c->variants[0]->n_playlists &&
+-        c->variants[0]->playlists[0]->type == PLS_TYPE_EVENT &&
+-        !c->variants[0]->playlists[0]->finished) {
+-        struct playlist *p = c->variants[0]->playlists[0];
++    if (c->n_variants && c->variants[c->selected_variant]->n_playlists &&
++        c->variants[c->selected_variant]->playlists[0]->type == PLS_TYPE_EVENT &&
++        !c->variants[c->selected_variant]->playlists[0]->finished) {
++        struct playlist *p = c->variants[c->selected_variant]->playlists[0];
+         int64_t duration = 0;
+         for (int i = 0; i < p->n_segments; i++)
+             duration += p->segments[i]->duration;
+@@ -2696,6 +2704,75 @@ static int hls_close(AVFormatContext *s)
+     return 0;
+ }
+ 
++/* Is the rendition part of what hls_quality_mode / hls_audio_default_only
++ * leave to be opened? */
++static int rendition_selected(HLSContext *c, struct rendition *rend)
++{
++    struct variant *v = c->variants[c->selected_variant];
++    const char *group = rend->type == AVMEDIA_TYPE_AUDIO ? v->audio_group :
++                        rend->type == AVMEDIA_TYPE_VIDEO ? v->video_group :
++                        v->subtitles_group;
++    int i;
++
++    if (c->hls_quality_mode && strcmp(group, rend->group_id))
++        return 0;
++    if (c->hls_audio_default_only && rend->type == AVMEDIA_TYPE_AUDIO &&
++        !(rend->disposition & AV_DISPOSITION_DEFAULT)) {
++        /* a group without a default rendition keeps all of them */
++        for (i = 0; i < c->n_renditions; i++) {
++            struct rendition *other = c->renditions[i];
++            if (other->type == AVMEDIA_TYPE_AUDIO &&
++                !strcmp(other->group_id, rend->group_id) &&
++                (other->disposition & AV_DISPOSITION_DEFAULT))
++                return 0;
++        }
++    }
++    return 1;
++}
++
++/* hls_quality_mode: only the variant with the lowest (1) or highest (2)
++ * BANDWIDTH and the renditions of its groups are opened.
++ * hls_audio_default_only: of an audio group with a DEFAULT=YES rendition only
++ * that one is opened. A playlist stays if anything that is kept refers to it
++ * (playlists are shared by URL). Without the options nothing is excluded. */
++static void preselect_playlists(HLSContext *c)
++{
++    int i, j;
++
++    c->selected_variant = 0;
++    if (!c->hls_quality_mode && !c->hls_audio_default_only) {
++        for (i = 0; i < c->n_playlists; i++)
++            c->playlists[i]->excluded = 0;
++        return;
++    }
++    if (c->hls_quality_mode) {
++        for (i = 1; i < c->n_variants; i++) {
++            int bandwidth = c->variants[i]->bandwidth;
++            int best = c->variants[c->selected_variant]->bandwidth;
++            if ((c->hls_quality_mode == 1 && bandwidth < best) ||
++                (c->hls_quality_mode == 2 && bandwidth > best))
++                c->selected_variant = i;
++        }
++    }
++    for (i = 0; i < c->n_playlists; i++) {
++        struct playlist *pls = c->playlists[i];
++        int keep = 0;
++
++        for (j = 0; j < c->n_variants; j++) {
++            if ((!c->hls_quality_mode || j == c->selected_variant) &&
++                c->variants[j]->n_playlists &&
++                c->variants[j]->playlists[0] == pls)
++                keep = 1;
++        }
++        for (j = 0; j < c->n_renditions; j++) {
++            struct rendition *rend = c->renditions[j];
++            if (rend->playlist == pls && rendition_selected(c, rend))
++                keep = 1;
++        }
++        pls->excluded = !keep;
++    }
++}
++
+ static int hls_read_header(AVFormatContext *s)
+ {
+     HLSContext *c = s->priv_data;
+@@ -2706,6 +2783,7 @@ static int hls_read_header(AVFormatContext *s)
+     c->interrupt_callback = &s->interrupt_callback;
+ 
+     c->first_packet = 1;
++    c->selected_variant = 0;
+     c->first_timestamp = AV_NOPTS_VALUE;
+     c->first_timestamp_pls = NULL;
+     c->cur_timestamp = AV_NOPTS_VALUE;
+@@ -2743,11 +2821,14 @@ static int hls_read_header(AVFormatContext *s)
+         av_log(s, AV_LOG_WARNING, "Empty playlist\n");
+         return AVERROR_EOF;
+     }
++    preselect_playlists(c);
+     /* If the playlist only contained playlists (Master Playlist),
+      * parse each individual playlist. */
+     if (c->n_playlists > 1 || c->playlists[0]->n_segments == 0) {
+         for (i = 0; i < c->n_playlists; i++) {
+             struct playlist *pls = c->playlists[i];
++            if (pls->excluded)
++                continue;
+             pls->m3u8_hold_counters = 0;
+             if ((ret = parse_playlist(c, pls->url, pls, NULL)) < 0) {
+                 av_log(s, AV_LOG_WARNING, "parse_playlist error %s [%s]\n", av_err2str(ret), pls->url);
+@@ -2760,6 +2841,8 @@ static int hls_read_header(AVFormatContext *s)
+     }
+ 
+     for (i = 0; i < c->n_variants; i++) {
++        if (c->variants[i]->playlists[0]->excluded)
++            continue;
+         if (c->variants[i]->playlists[0]->n_segments == 0) {
+             av_log(s, AV_LOG_WARNING, "Empty segment [%s]\n", c->variants[i]->playlists[0]->url);
+             c->variants[i]->playlists[0]->broken = 1;
+@@ -2768,11 +2851,12 @@ static int hls_read_header(AVFormatContext *s)
+ 
+     /* Calculate the total duration of the stream if all segments are
+      * available (finished or EVENT playlists). */
+-    if (c->variants[0]->playlists[0]->finished ||
+-        c->variants[0]->playlists[0]->type == PLS_TYPE_EVENT) {
++    if (c->variants[c->selected_variant]->playlists[0]->finished ||
++        c->variants[c->selected_variant]->playlists[0]->type == PLS_TYPE_EVENT) {
++        struct playlist *main_pls = c->variants[c->selected_variant]->playlists[0];
+         int64_t duration = 0;
+-        for (i = 0; i < c->variants[0]->playlists[0]->n_segments; i++)
+-            duration += c->variants[0]->playlists[0]->segments[i]->duration;
++        for (i = 0; i < main_pls->n_segments; i++)
++            duration += main_pls->segments[i]->duration;
+         s->duration = duration;
+     }
+ 
+@@ -2803,7 +2887,7 @@ static int hls_read_header(AVFormatContext *s)
+     for (i = 0; i < c->n_playlists; i++) {
+         struct playlist *pls = c->playlists[i];
+ 
+-        if (pls->n_segments == 0)
++        if (pls->excluded || pls->n_segments == 0)
+             continue;
+ 
+         pls->cur_seq_no = select_cur_seq_no(c, pls);
+@@ -2820,6 +2904,9 @@ static int hls_read_header(AVFormatContext *s)
+         AVDictionary *options = NULL;
+         struct segment *seg = NULL;
+ 
++        if (pls->excluded)
++            continue;
++
+         if (!(pls->ctx = avformat_alloc_context()))
+             return AVERROR(ENOMEM);
+ 
+@@ -3067,7 +3154,7 @@ static int recheck_discard_flags(AVFormatContext *s, int first)
+ 
+         cur_needed = playlist_needed(c->playlists[i]);
+ 
+-        if (pls->broken) {
++        if (pls->broken || pls->excluded) {
+             continue;
+         }
+         if (cur_needed && !pls->needed) {
+@@ -3590,6 +3677,10 @@ static int hls_probe(const AVProbeData *p)
+ #define OFFSET(x) offsetof(HLSContext, x)
+ #define FLAGS AV_OPT_FLAG_DECODING_PARAM
+ static const AVOption hls_options[] = {
++    {"hls_quality_mode", "Preselect one variant: 0=all, 1=lowest bandwidth, 2=highest bandwidth",
++        OFFSET(hls_quality_mode), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 2, FLAGS},
++    {"hls_audio_default_only", "Only open default audio renditions when a group has a default",
++        OFFSET(hls_audio_default_only), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
+     {"live_start_index", "segment index to start live streams at (negative values are from the end)",
+         OFFSET(live_start_index), AV_OPT_TYPE_INT, {.i64 = -3}, INT_MIN, INT_MAX, FLAGS},
+     {"prefer_x_start", "prefer to use #EXT-X-START if it's in playlist instead of live_start_index",
+diff --git a/libavformat/tests/hls_selection.c b/libavformat/tests/hls_selection.c
+new file mode 100644
+index 0000000000..51776347a6
+--- /dev/null
++++ b/libavformat/tests/hls_selection.c
+@@ -0,0 +1,119 @@
++/* This file is part of FFmpeg, licensed under the GNU LGPL version 2.1 or later. */
++#include "libavutil/avassert.h"
++#include "libavformat/hls.c"
++
++static void test_preselection(void)
++{
++    struct playlist low = {0}, high = {0}, audio[140];
++    struct playlist *low_pls[] = {&low}, *high_pls[] = {&high};
++    struct variant low_var = {.bandwidth = 100, .n_playlists = 1, .playlists = low_pls};
++    struct variant high_var = {.bandwidth = 900, .n_playlists = 1, .playlists = high_pls};
++    struct variant *variants[] = {&low_var, &high_var};
++    struct rendition renditions[140] = {{0}};
++    struct rendition *rendition_ptrs[140];
++    struct playlist *playlists[142] = {&low, &high};
++    HLSContext c = {.n_variants = 2, .variants = variants,
++                    .n_playlists = 142, .playlists = playlists,
++                    .n_renditions = 140, .renditions = rendition_ptrs};
++    int i;
++
++    memset(audio, 0, sizeof(audio));
++    av_strlcpy(low_var.audio_group, "audio", sizeof(low_var.audio_group));
++    av_strlcpy(high_var.audio_group, "audio", sizeof(high_var.audio_group));
++    for (i = 0; i < 140; i++) {
++        renditions[i].type = AVMEDIA_TYPE_AUDIO;
++        av_strlcpy(renditions[i].group_id, "audio", sizeof(renditions[i].group_id));
++        renditions[i].playlist = &audio[i];
++        rendition_ptrs[i] = &renditions[i];
++        playlists[i + 2] = &audio[i];
++    }
++    /* the defaults exclude nothing */
++    preselect_playlists(&c);
++    av_assert0(!low.excluded && !high.excluded);
++    for (i = 0; i < 140; i++)
++        av_assert0(!audio[i].excluded);
++    c.hls_quality_mode = 2;
++    preselect_playlists(&c);
++    av_assert0(c.selected_variant == 1 && low.excluded && !high.excluded);
++    for (i = 0; i < 140; i++)
++        av_assert0(!audio[i].excluded);
++    c.hls_audio_default_only = 1;
++    preselect_playlists(&c);
++    for (i = 0; i < 140; i++)
++        av_assert0(!audio[i].excluded); /* No default: retain the entire group. */
++    renditions[139].disposition = AV_DISPOSITION_DEFAULT;
++    preselect_playlists(&c);
++    for (i = 0; i < 140; i++)
++        av_assert0(audio[i].excluded == (i != 139));
++    c.hls_quality_mode = 0;
++    preselect_playlists(&c);
++    av_assert0(c.selected_variant == 0 && !low.excluded && !high.excluded &&
++               audio[0].excluded && !audio[139].excluded);
++    c.hls_quality_mode = 1;
++    preselect_playlists(&c);
++    av_assert0(c.selected_variant == 0 && !low.excluded && high.excluded);
++    /* A rendition URL shared with a selected variant must remain open. */
++    c.hls_quality_mode = 2;
++    renditions[0].playlist = &low;
++    preselect_playlists(&c);
++    av_assert0(c.selected_variant == 1 && low.excluded);
++    renditions[0].disposition = AV_DISPOSITION_DEFAULT;
++    renditions[139].disposition = 0;
++    preselect_playlists(&c);
++    av_assert0(!low.excluded && !high.excluded && audio[139].excluded);
++    /* The renditions of another group go with their variant. */
++    av_strlcpy(low_var.audio_group, "other", sizeof(low_var.audio_group));
++    av_strlcpy(renditions[5].group_id, "other", sizeof(renditions[5].group_id));
++    c.hls_audio_default_only = 0;
++    preselect_playlists(&c);
++    av_assert0(audio[5].excluded && !audio[6].excluded && !high.excluded);
++    c.hls_quality_mode = 1;
++    preselect_playlists(&c);
++    av_assert0(!audio[5].excluded && audio[6].excluded && high.excluded && !low.excluded);
++    /* Both options off again: everything is back. */
++    c.hls_quality_mode = 0;
++    preselect_playlists(&c);
++    av_assert0(!audio[5].excluded && !audio[6].excluded && !high.excluded && !low.excluded);
++}
++
++/* The media sequence of a live playlist restarted far below the position
++ * read ("avformat/hls: resync to the live edge after a media sequence
++ * wrap"): reading goes on one segment before the live edge. A position up
++ * to six segments past the window is a lagging playlist, not a restart. */
++static void test_sequence_reset(void)
++{
++    struct segment seg = {.duration = 300000};
++    struct segment *segments[] = {&seg, &seg, &seg, &seg, &seg};
++    struct playlist pls = {.start_seq_no = 31, .n_segments = 5, .segments = segments};
++    HLSContext c = {.max_reload = 1, .m3u8_hold_counters = 1000};
++
++    pls.cur_seq_no = pls.last_seq_no = 42; /* Six beyond the window is still tolerated. */
++    pls.last_load_time = av_gettime_relative();
++    av_assert0(reload_playlist(&pls, &c) == AVERROR_EOF && pls.cur_seq_no == 42);
++    pls.cur_seq_no = pls.last_seq_no = 43;
++    pls.last_load_time = av_gettime_relative();
++    av_assert0(!reload_playlist(&pls, &c) && pls.cur_seq_no == 34 && pls.last_seq_no == 34);
++}
++
++/* An EVENT playlist that is not finished starts like any live playlist. */
++static void test_event_start(void)
++{
++    struct segment seg = {.duration = 300000};
++    struct segment *segments[] = {&seg, &seg, &seg, &seg, &seg};
++    struct playlist pls = {.start_seq_no = 31, .n_segments = 5, .segments = segments,
++                           .type = PLS_TYPE_EVENT};
++    HLSContext c = {.live_start_index = -3, .cur_timestamp = AV_NOPTS_VALUE,
++                    .first_timestamp = AV_NOPTS_VALUE, .first_packet = 1};
++
++    av_assert0(select_cur_seq_no(&c, &pls) == 33);
++    pls.finished = 1;
++    av_assert0(select_cur_seq_no(&c, &pls) == 31);
++}
++
++int main(void)
++{
++    test_preselection();
++    test_sequence_reset();
++    test_event_start();
++    return 0;
++}
+diff --git a/tests/fate/libavformat.mak b/tests/fate/libavformat.mak
+index 7bd20cf9c8..5c27f9d376 100644
+--- a/tests/fate/libavformat.mak
++++ b/tests/fate/libavformat.mak
+@@ -32,6 +32,11 @@ FATE_LIBAVFORMAT-$(call ALLYES, MP4_MUXER ISMV_MUXER) += fate-movenc
+ fate-movenc: libavformat/tests/movenc$(EXESUF)
+ fate-movenc: CMD = run libavformat/tests/movenc$(EXESUF)
+ 
++FATE_LIBAVFORMAT-$(CONFIG_HLS_DEMUXER) += fate-hls-selection
++fate-hls-selection: libavformat/tests/hls_selection$(EXESUF)
++fate-hls-selection: CMD = run libavformat/tests/hls_selection$(EXESUF)
++fate-hls-selection: CMP = null
++
+ FATE_LIBAVFORMAT-$(CONFIG_IMF_DEMUXER) += fate-imf
+ fate-imf: libavformat/tests/imf$(EXESUF)
+ fate-imf: CMD = run libavformat/tests/imf$(EXESUF)

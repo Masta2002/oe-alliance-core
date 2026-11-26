@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:06:35 +0100
+Subject: [PATCH] avformat/dashdec: http options only for http segments, local
+ byte-range segments
+
+Supported for local manifests after this: segments in files of their own,
+one file per representation, byte-range segments.
+
+Default behaviour: changed for local (file://) manifests only, plus one
+fix for all: the http options of 0020 are set only for http(s) segments
+(the file protocol rejected seekable=1, local single-file manifests did
+not open); local byte-range segments seek to their offset (9.0.2 fed the
+start of the file for every segment); read_data() returns AVERROR_EOF
+instead of 0 at the end of a byte-range segment (9.0.2 loops forever in
+avio_seek() when a demuxer skips past a short range, local and over
+HTTP). Requests over http are unchanged.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  80449c6bb1 avformat/dashdec: the http options of a segment only for http urls (Masta2002)
+
+Upstream-Status: Pending
+---
+ libavformat/dashdec.c | 47 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/dashdec.c b/libavformat/dashdec.c
+index 03b3a796f8..78865edc0e 100644
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -216,6 +216,19 @@ static int ishttp(char *url)
+     return proto_name && av_strstart(proto_name, "http", NULL);
+ }
+ 
++/* 1 if open_url() reaches the url through http(s), also below crypto */
++static int segment_is_http(const char *url)
++{
++    const char *proto_name = NULL;
++
++    if (av_strstart(url, "crypto", NULL) && (url[6] == '+' || url[6] == ':'))
++        proto_name = avio_find_protocol_name(url + 7);
++    if (!proto_name)
++        proto_name = avio_find_protocol_name(url);
++
++    return proto_name && av_strstart(proto_name, "http", NULL);
++}
++
+ static int aligned(int val)
+ {
+     return ((val + 0x3F) >> 6) << 6;
+@@ -2171,6 +2184,7 @@ static int open_input(DASHContext *c, struct representation *pls, struct fragmen
+     AVDictionary *opts = NULL;
+     char *url = NULL;
+     int ret = 0;
++    int is_http;
+ 
+     url = av_mallocz(c->max_url_size);
+     if (!url) {
+@@ -2185,7 +2199,18 @@ static int open_input(DASHContext *c, struct representation *pls, struct fragmen
+         av_dict_set_int(&opts, "end_offset", seg->url_offset + seg->size, 0);
+     }
+ 
+-    if( pls->type == AVMEDIA_TYPE_SUBTITLE )
++    ff_make_absolute_url(url, c->max_url_size, c->base_url, seg->url);
++
++    is_http = segment_is_http(url);
++    if (!is_http)
++    {
++        /* the options below are http options. The file protocol has
++         * a seekable option of its own, which only takes -1 and 0: with
++         * seekable=1 a local file could not be opened at all. A local file
++         * is opened with the defaults, as in FFmpeg without these patches;
++         * the start of a byte range is looked up after opening. */
++    }
++    else if( pls->type == AVMEDIA_TYPE_SUBTITLE )
+     {
+         /* disable seeking for subtitles - subtitles are small and many servers doesn't support byterange for subtitles */
+         av_dict_set(&opts, "seekable", "0", 0);
+@@ -2205,11 +2230,22 @@ static int open_input(DASHContext *c, struct representation *pls, struct fragmen
+         av_dict_set(&opts, "multiple_requests", "1", 0);
+     }
+ 
+-    ff_make_absolute_url(url, c->max_url_size, c->base_url, seg->url);
+     av_log(pls->parent, AV_LOG_VERBOSE, "DASH request for url '%s', offset %"PRId64"\n",
+            url, seg->url_offset);
+     ret = open_url(pls->parent, &pls->input, url, &c->avio_opts, opts, NULL);
+ 
++    if (ret >= 0 && !is_http && seg->size >= 0 && seg->url_offset > 0) {
++        /* A byte range segment: http starts at the range with the offset
++         * option, the file protocol does not know it and starts at the
++         * beginning of the file. read_from_url() ends the segment after
++         * seg->size bytes. */
++        int64_t pos = avio_seek(pls->input, seg->url_offset, SEEK_SET);
++        if (pos < 0) {
++            ff_format_io_close(pls->parent, &pls->input);
++            ret = pos;
++        }
++    }
++
+ cleanup:
+     av_free(url);
+     av_dict_free(&opts);
+@@ -2337,6 +2373,13 @@ restart:
+     if (ret > 0)
+         goto end;
+ 
++    /* A byte range segment read to its end gives a read of 0 bytes, which
++     * returns 0. For the caller 0 is not an end: a demuxer that skips to
++     * a position behind the data of the segment (a range that is shorter
++     * than the media in it) asked for more forever. */
++    if (!ret)
++        ret = AVERROR_EOF;
++
+     if (c->is_live || v->cur_seq_no < v->last_seq_no) {
+         if (!v->is_restart_needed)
+             v->cur_seq_no++;

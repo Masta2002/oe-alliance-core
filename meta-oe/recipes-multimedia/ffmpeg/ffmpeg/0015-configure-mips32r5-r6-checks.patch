@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:04:33 +0100
+Subject: [PATCH] configure: check the MIPS32 R5/R6 ISA level again
+
+0005-mips64-cpu-detection removes the toolchain checks of mips32r6 and
+mips32r5 together with the mips64r6 one. Without them both stay enabled
+on every 32-bit MIPS build that does not pass --disable-mips32r5/
+--disable-mips32r6, configure then adds -mfp64 with the FPU inline
+assembly and every link against an FP32 C library fails. Keep the mips64
+change, restore the two mips32 checks.
+
+Default behaviour: build only. 32-bit MIPS builds that do not pass
+--disable-mips32r6 get the toolchain check of FFmpeg back; nothing
+changes at run time.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  db7e9f8d74 configure: check the MIPS32 R5/R6 ISA level again (Masta2002)
+
+Upstream-Status: Inappropriate [fixes OE-A 0005-mips64-cpu-detection]
+---
+ configure | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/configure b/configure
+index c236fc4632..39043af38e 100755
+--- a/configure
++++ b/configure
+@@ -6731,6 +6731,10 @@ elif enabled mips; then
+ 
+         disable mips32r6 && disable mips32r5 && disable mips32r2
+     else
++        enabled mips32r6 && check_inline_asm mips32r6 '"aui $0, $0, 0"' &&
++            disable mips32r5 && disable mips32r2
++
++        enabled mips32r5 && check_inline_asm mips32r5 '"eretnc"'
+         enabled mips32r2 && check_inline_asm mips32r2 '"ext $0, $0, 0, 1"'
+ 
+         disable mips64r6 && disable mips64r5 && disable mips64r2

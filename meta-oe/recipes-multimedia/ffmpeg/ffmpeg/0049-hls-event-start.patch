@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Thu, 26 Nov 2026 20:08:21 +0100
+Subject: [PATCH] avformat/hls: start unfinished EVENT playlists at their first
+ segment
+
+EVENT playlists are used for archive entries of programmes that are still
+broadcast (ArchivCZSK) and are meant to be played from their beginning.
+skyjet18 e8fef158d3 skipped the whole live block of select_cur_seq_no()
+for EVENT playlists; 91748d10cb (skyjet18/FFmpeg #11) keeps EXT-X-START
+and an explicit live_start_index working. FATE: fate-hls-selection
+(test_event_start).
+
+Default behaviour: CHANGED: an unfinished EVENT playlist (no
+EXT-X-ENDLIST) starts at its first segment instead of three segments
+before the live edge, unless #EXT-X-START applies or the caller sets
+live_start_index (new constant "auto" is the default: -3 for live
+playlists as before, the first segment for unfinished EVENT playlists).
+Live (sliding window) and VOD playlists are unchanged. Callers that want
+the old start pass -live_start_index -3.
+
+Source commits (skyjet18/FFmpeg release/9.0-patched at 95f305c8b1):
+  e8fef158d3 hls: fix event type playlist - it shoult start playback from beginning (skyjet18)
+  91748d10cb avformat/hls: honour EXT-X-START and live_start_index for EVENT playlists (Masta2002)
+
+Upstream-Status: Pending
+---
+ doc/demuxers.texi                 |  2 ++
+ libavformat/hls.c                 | 23 +++++++++++++----
+ libavformat/tests/hls_selection.c | 43 +++++++++++++++++++++++++++++--
+ 3 files changed, 61 insertions(+), 7 deletions(-)
+
+diff --git a/doc/demuxers.texi b/doc/demuxers.texi
+index 71fe605967..481a4fc694 100644
+--- a/doc/demuxers.texi
++++ b/doc/demuxers.texi
+@@ -615,6 +615,8 @@ a default retain all renditions. Disabled by default.
+ 
+ @item live_start_index
+ segment index to start live streams at (negative values are from the end).
++If not set, live streams start at -3 and unfinished EVENT playlists start at
++their first segment (unless #EXT-X-START applies with @option{prefer_x_start}).
+ 
+ @item prefer_x_start
+ prefer to use #EXT-X-START if it's in playlist instead of live_start_index.
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index ba1a2bc8cf..2ded03c4ca 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -61,6 +61,10 @@
+ #define MPEG_TIME_BASE 90000
+ #define MPEG_TIME_BASE_Q (AVRational){1, MPEG_TIME_BASE}
+ 
++/* live_start_index not set by the caller: -3, but an unfinished EVENT
++ * playlist starts on its first segment */
++#define LIVE_START_INDEX_AUTO INT_MIN
++
+ /*
+  * An apple http stream consists of a playlist with media segment files,
+  * played sequentially. There may be several playlists with the same
+@@ -3149,6 +3153,8 @@ static int64_t seq_no_by_anchor(HLSContext *c, struct playlist *pls, int64_t tim
+ static int64_t select_cur_seq_no(HLSContext *c, struct playlist *pls)
+ {
+     int64_t seq_no;
++    int live_start_index = c->live_start_index == LIVE_START_INDEX_AUTO ?
++                           -3 : c->live_start_index;
+ 
+     if (!pls->finished && !c->first_packet &&
+         av_gettime_relative() - pls->last_load_time >= default_reload_interval(pls))
+@@ -3163,7 +3169,13 @@ static int64_t select_cur_seq_no(HLSContext *c, struct playlist *pls)
+         return seq_no;
+     }
+ 
+-    if (!pls->finished) {
++    /* An unfinished EVENT playlist starts on its first segment, unless
++     * #EXT-X-START applies or the caller set live_start_index. */
++    if (!pls->finished &&
++        (pls->type != PLS_TYPE_EVENT ||
++         (c->first_packet &&
++          ((pls->time_offset_flag && c->prefer_x_start) ||
++           c->live_start_index != LIVE_START_INDEX_AUTO)))) {
+         if (!c->first_packet) { /* we are doing a segment selection during playback */
+             int in_window = c->cur_seq_no >= pls->start_seq_no &&
+                             c->cur_seq_no < pls->start_seq_no + pls->n_segments;
+@@ -3207,11 +3219,11 @@ static int64_t select_cur_seq_no(HLSContext *c, struct playlist *pls)
+ 
+         /* If this is a live stream, start live_start_index segments from the
+          * start or end */
+-        if (c->live_start_index < 0)
++        if (live_start_index < 0)
+             seq_no = pls->start_seq_no + FFMAX(pls->n_segments +
+-                                            c->live_start_index, 0);
++                                            live_start_index, 0);
+         else
+-            seq_no = pls->start_seq_no + FFMIN(c->live_start_index,
++            seq_no = pls->start_seq_no + FFMIN(live_start_index,
+                                             pls->n_segments - 1);
+ 
+         /* If #EXT-X-START in playlist, need to recalculate */
+@@ -4569,7 +4581,8 @@ static const AVOption hls_options[] = {
+     {"hls_audio_default_only", "Only open default audio renditions when a group has a default",
+         OFFSET(hls_audio_default_only), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
+     {"live_start_index", "segment index to start live streams at (negative values are from the end)",
+-        OFFSET(live_start_index), AV_OPT_TYPE_INT, {.i64 = -3}, INT_MIN, INT_MAX, FLAGS},
++        OFFSET(live_start_index), AV_OPT_TYPE_INT, {.i64 = LIVE_START_INDEX_AUTO}, INT_MIN, INT_MAX, FLAGS, .unit = "live_start_index"},
++    {"auto", "-3, the first segment for EVENT playlists", 0, AV_OPT_TYPE_CONST, {.i64 = LIVE_START_INDEX_AUTO}, 0, 0, FLAGS, .unit = "live_start_index"},
+     {"prefer_x_start", "prefer to use #EXT-X-START if it's in playlist instead of live_start_index",
+         OFFSET(prefer_x_start), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS},
+     {"allowed_extensions", "List of file extensions that hls is allowed to access",
+diff --git a/libavformat/tests/hls_selection.c b/libavformat/tests/hls_selection.c
+index 006390fd33..a6c8266663 100644
+--- a/libavformat/tests/hls_selection.c
++++ b/libavformat/tests/hls_selection.c
+@@ -263,19 +263,58 @@ static void test_sequence_reset(void)
+     av_assert0(!reload_playlist(&pls, &c) && pls.cur_seq_no == 34 && pls.last_seq_no == 34);
+ }
+ 
+-/* An EVENT playlist that is not finished starts like any live playlist. */
++/* An EVENT playlist that is not finished starts on its first segment,
++ * unless #EXT-X-START applies or live_start_index was set; then it starts
++ * like any live playlist. Live playlists start as before. */
+ static void test_event_start(void)
+ {
+     struct segment seg = {.duration = 300000};
+     struct segment *segments[] = {&seg, &seg, &seg, &seg, &seg};
+     struct playlist pls = {.start_seq_no = 31, .n_segments = 5, .segments = segments,
+                            .type = PLS_TYPE_EVENT};
+-    HLSContext c = {.live_start_index = -3, .cur_timestamp = AV_NOPTS_VALUE,
++    HLSContext c = {.live_start_index = LIVE_START_INDEX_AUTO, .cur_timestamp = AV_NOPTS_VALUE,
+                     .first_timestamp = AV_NOPTS_VALUE, .first_packet = 1};
+ 
++    av_assert0(select_cur_seq_no(&c, &pls) == 31);
++    /* #EXT-X-START:TIME-OFFSET=-0.6 is ignored without prefer_x_start */
++    pls.time_offset_flag = 1;
++    pls.start_time_offset = -600000;
++    av_assert0(select_cur_seq_no(&c, &pls) == 31);
++    /* with it: 0.6 s before the end of the 1.5 s window */
++    c.prefer_x_start = 1;
++    av_assert0(select_cur_seq_no(&c, &pls) == 34);
++    c.live_start_index = -3;
++    av_assert0(select_cur_seq_no(&c, &pls) == 34);
++    /* live_start_index set by the caller */
++    c.prefer_x_start = 0;
++    av_assert0(select_cur_seq_no(&c, &pls) == 33);
++    pls.time_offset_flag = 0;
++    av_assert0(select_cur_seq_no(&c, &pls) == 33);
++    c.live_start_index = 1;
++    av_assert0(select_cur_seq_no(&c, &pls) == 32);
++    /* during playback: by timestamp, as before */
++    c.first_packet = 0;
++    c.cur_timestamp = 650000;
++    pls.last_load_time = av_gettime_relative();
+     av_assert0(select_cur_seq_no(&c, &pls) == 33);
++    c.first_packet = 1;
++    c.cur_timestamp = AV_NOPTS_VALUE;
+     pls.finished = 1;
+     av_assert0(select_cur_seq_no(&c, &pls) == 31);
++    c.live_start_index = LIVE_START_INDEX_AUTO;
++    av_assert0(select_cur_seq_no(&c, &pls) == 31);
++
++    /* a live playlist: -3 by default, #EXT-X-START with prefer_x_start */
++    pls.finished = 0;
++    pls.type = PLS_TYPE_UNSPECIFIED;
++    av_assert0(select_cur_seq_no(&c, &pls) == 33);
++    c.live_start_index = -3;
++    av_assert0(select_cur_seq_no(&c, &pls) == 33);
++    c.live_start_index = 0;
++    av_assert0(select_cur_seq_no(&c, &pls) == 31);
++    pls.time_offset_flag = 1;
++    c.prefer_x_start = 1;
++    av_assert0(select_cur_seq_no(&c, &pls) == 34);
+ }
+ 
+ /* A live rendition without discontinuities that is switched in again: by
