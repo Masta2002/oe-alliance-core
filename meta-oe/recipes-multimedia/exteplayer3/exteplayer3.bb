@@ -10,8 +10,39 @@ RDEPENDS:${PN} += "ffmpeg-ext-libs libxml2 zlib bzip2 liblzma libbluray openssl 
 inherit gitpkgv autotools pkgconfig upx-compress
 
 SRCREV = "${AUTOREV}"
-PV = "185+git"
-PKGV = "185+git${GITPKGV}"
+
+# The version of the package is the version of the player, read from the
+# source when the package is made (as GITPKGV, the source is there then), so
+# a new player version needs no change here: EXTEPLAYER3_VERSION in
+# include/version.h, in older trees the number after the EPLAYER3_EXTENDED
+# message in main/exteplayer.c. While the recipe is parsed the source is not
+# there yet: 0.
+def exteplayer3_version(d):
+    import os
+    import re
+    s = d.getVar('S')
+    try:
+        with open(os.path.join(s, 'include', 'version.h'), encoding='utf-8', errors='replace') as f:
+            m = re.search(r'^\s*#\s*define\s+EXTEPLAYER3_VERSION\s+(\d+)', f.read(), re.M)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(s, 'main', 'exteplayer.c'), encoding='utf-8', errors='replace') as f:
+            m = re.search(r'EPLAYER3_EXTENDED.*?"\s*,\s*(\d+)\s*[,)]', f.read(), re.S)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return '0'
+
+EXTEPLAYER3_VERSION = "${@exteplayer3_version(d)}"
+# not part of the task signatures (it differs between parsing and packaging)
+EXTEPLAYER3_VERSION[vardepvalue] = ""
+
+PV = "git"
+PKGV = "${EXTEPLAYER3_VERSION}+git${GITPKGV}"
 
 SRC_URI:openbh = "git://github.com/BlackHole/exteplayer3.git;branch=master;protocol=https"
 SRC_URI:openvix = "git://github.com/OpenViX/exteplayer3.git;branch=master;protocol=https"
