@@ -8,6 +8,8 @@ PR = "r1"
 # WebVTT), each patch names its source commits in its header.
 # 0014 is the release/9.0 fix 2120a1d626: drop it with FFmpeg 9.0.3 and
 # remove the "pls->input_reuse = 0;" line from 0008.
+# 0052-0053: HLS seek fixes on top (backward seeks on the first keyframe
+# of the segment, init section served again after a seek).
 SRC_URI += "file://0001-makefile-add-demux-header.patch \
             file://0002-fix-mpegts.patch \
             file://0003-allow-to-choose-rtmp-impl-at-runtime.patch \
@@ -59,6 +61,8 @@ SRC_URI += "file://0001-makefile-add-demux-header.patch \
             file://0049-hls-event-start.patch \
             file://0050-fftools-stream-specifier-codec.patch \
             file://0051-tests-hls-dash-http-loopback.patch \
+            file://0052-hls-backward-seek-first-keyframe.patch \
+            file://0053-hls-init-section-after-seek.patch \
             "
 
 PACKAGECONFIG:append = " gpl libbluray dav1d libfreetype librtmp libxml2 openssl x264 x265 srt"

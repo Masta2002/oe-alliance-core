@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Masta2002 <Masta2002@gmx.net>
+Date: Sat, 28 Nov 2026 10:21:05 +0100
+Subject: [PATCH] avformat/hls: serve the init section again after a seek
+ instead of fetching it
+
+reset_playlist() cleared cur_init_section, so the next segment fetched
+its Media Initialization Section again: every seek of an fMP4/CMAF
+playlist cost one more request before the first media byte.
+
+The init section is still in init_sec_buf. Mark it to be served again,
+and serve it from the buffer when the segment seeked to has the same
+init section; another one is fetched as before.
+
+Default behaviour: unchanged, except that an fMP4/CMAF seek no longer
+downloads the same init section again (the same bytes come from the
+buffer).
+
+Source commits (Masta2002/FFmpeg fix/hls-seek-first-keyframe, for
+skyjet18/FFmpeg release/9.0-patched):
+  c15b33d11e avformat/hls: serve the init section again after a seek instead of fetching it (Masta2002)
+
+Upstream-Status: Pending
+---
+ libavformat/hls.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 932a4a2f97..2d623d5eb7 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -205,6 +205,10 @@ struct playlist {
+     unsigned int init_sec_buf_size;
+     unsigned int init_sec_data_len;
+     unsigned int init_sec_buf_read_offset;
++    /* After a seek the segment demuxer needs the init section again: it is
++     * served again from init_sec_buf when the segment seeked to has the same
++     * one, and downloaded only when it has another one. */
++    int init_sec_resend;
+ 
+     /* The start of the segment that skip_image_head() read: head_buf holds
+      * head_len bytes, read_from_url() returns those from head_pos on before
+@@ -2359,9 +2363,14 @@ static int update_init_section(struct playlist *pls, struct segment *seg)
+     int64_t urlsize;
+     int ret;
+ 
+-    if (seg->init_section == pls->cur_init_section)
++    if (seg->init_section == pls->cur_init_section) {
++        if (pls->init_sec_resend && pls->cur_init_section)
++            pls->init_sec_buf_read_offset = 0;
++        pls->init_sec_resend = 0;
+         return 0;
++    }
+ 
++    pls->init_sec_resend = 0;
+     pls->cur_init_section = NULL;
+ 
+     if (!seg->init_section)
+@@ -3981,8 +3990,9 @@ static void reset_playlist(struct playlist *pls)
+     if (pls->is_subtitle)
+         avformat_close_input(&pls->ctx);
+ 
+-    /* Reset the init segment so it's re-fetched and served appropriately */
+-    pls->cur_init_section = NULL;
++    /* The init section is served again before the segment seeked to; it is
++     * only fetched again when that segment has another one */
++    pls->init_sec_resend = 1;
+ }
+ 
+ static int recheck_discard_flags(AVFormatContext *s, int first)
