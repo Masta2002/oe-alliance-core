@@ -2,7 +2,7 @@ DESCRIPTION = "Zugriff auf die ZDF-Mediathek"
 require conf/license/license-gplv2.inc
 require conf/python/python3-compileall.inc
 
-RDEPENDS:${PN} = "python3-html python3-twisted-web"
+RDEPENDS:${PN} = "python3-html python3-requests python3-twisted-web"
 
 inherit gittag
 
